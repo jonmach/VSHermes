@@ -61,7 +61,7 @@ describe('endpoint core (dist/src/endpointCore.js)', () => {
 
   it('derives a compact host label for the chat tab title', () => {
     expect(hostLabel('http://10.0.0.5:8642')).toBe('10.0.0.5');
-    expect(hostLabel('https://hermes.mythumb.com')).toBe('hermes.mythumb.com');
+    expect(hostLabel('https://hermes.example.com')).toBe('hermes.example.com');
     expect(hostLabel('http://127.0.0.1:8642')).toBe('127.0.0.1');
     expect(hostLabel('HTTP://DOCKER-HOST:8642')).toBe('docker-host');
     expect(hostLabel('not a url')).toBe('');
