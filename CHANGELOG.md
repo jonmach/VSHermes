@@ -1,5 +1,107 @@
 # Changelog
 
+## 2.1.0 (2026-12-14)
+
+- **A run survives a window reload.** Reloading VS Code while a turn was
+  working used to drop the run from the panel — the reply arrived in the
+  session but nothing showed it. Each submission now carries an
+  `Idempotency-Key` and is recorded (key, session, run id) before it leaves,
+  so reopening that session asks the gateway whether the run is still live and
+  attaches to it: the transcript comes back, streaming continues, and a pending
+  approval card is rebuilt from the same prompt id and generation the answer
+  path uses. The key has a second effect — a repeated send can no longer start
+  a second turn, because Hermes replays the original run for an identical
+  retry. A record older than 30 minutes, or a run that already finished, is
+  dropped and the transcript refresh shows the result instead. The panel also
+  reopens the session that was open before the reload — it used to come back
+  empty ("No session yet"), which left a still-running turn with no surface to
+  attach to. Depends on Hermes's `runs_idempotency` support; older servers
+  simply keep the previous behaviour.
+- **A reattached run continues from live, never re-rendered.** The transcript
+  fetched at open is the record of everything before the reload, so the
+  reattach deliberately asks for the live tail only (`Last-Event-ID` past any
+  real sequence) instead of replaying the run's buffer on top of it. Replaying
+  duplicated finished turns and re-showed approval cards that were already
+  answered — clicking one could only fail with `400 invalid_params`. An
+  approval that is still live is rebuilt from the run projection, which is the
+  only source that knows it is still pending; a click on one the gateway no
+  longer lists now says so plainly instead of sending a request it must refuse.
+- **The reload record is a file, not Memento.** `context.globalState` is written
+  to the server's `state.vscdb`, which on this install is a 0-byte file with no
+  tables — nothing has ever been stored in it, so a record written through it
+  would vanish without a trace and the feature would look implemented while
+  never working. The record now lives in `vsh-state.json` under
+  `globalStorageUri`, which is a real directory, checkable by eye and by test.
+- **A gateway restart now reads as a restart, not a mystery.** Hermes 1.0.x
+  reports a turn cut short by shutdown as `status: interrupted` (and a run still
+  draining carries `shutdown_requested_at`), and it sends `run.interrupted` on
+  the stream. All three were ignored, so the user got "the connection to the
+  gateway was lost" whether the turn had failed, finished unseen, or been
+  restarted out from under it. Each verdict now gets one true sentence: an
+  interruption says so, a run that finished while the stream was down refreshes
+  the transcript and shows the answer, a draining gateway warns before it cuts
+  out, and only an unreadable status falls back to the connection error.
+- **A turn whose outcome was lost now offers a way out.** If the gateway
+  restarts mid-turn, the run reports `status: unknown` — explicitly not
+  terminal, and it holds later turns in that session until acknowledged. The
+  plugin used to say nothing and leave it there; it now offers a single
+  "Acknowledge" button, then reports what the gateway recorded (completed /
+  interrupted) and reloads the transcript. The same offer appears when a
+  reload finds such a run, instead of quietly forgetting it. Only shown where
+  the server advertises `run_unknown_resolution`.
+- **"Still working…" no longer outlives the run.** The stall note is a live
+  status, but a copy of it was written into the transcript when the stream
+  ended, so a finished turn could carry "Still working…" underneath it
+  forever. It is now dropped the moment the run settles — on a terminal event
+  or at stream end — and only ever lives while the run does. A dropped
+  connection still shows the error note that explains it.
+- **A record that cannot be saved says so, and there is a diagnostics command.**
+  If the storage directory refuses a write, the panel says which path failed
+  and what that costs (no session restore after a reload) instead of going
+  quiet. `VSHermes: Copy Diagnostics` puts the gateway, capabilities, session,
+  live run, record file, record contents and the log tail on the clipboard.
+- **Reload behaviour is covered by an executed test, not by hand-testing.**
+  `npm run test:reload` runs the extension's own code against a live gateway
+  with only the VS Code edges faked (`test/harness/`), then drops the
+  activation and starts another over the same state store — a real reload. It
+  asserts the session is restored, the run is reattached, no event the first
+  window rendered comes back, a still-pending approval card is rebuilt and the
+  click works, and a stale click never reaches the gateway.
+- **Read-only sessions are marked instead of failing on send.** Only a session
+  started through the API (`source: api_server`) accepts a run: the gateway
+  refuses any other stored source — a terminal (`local`) or scheduler (`cron`)
+  session — with `409 permission_denied` before it commits the turn. History
+  showed every session with no distinction, so opening one and typing produced
+  the raw pair "Stream ended with an error: permission_denied" / "Hermes API
+  error (409): permission_denied". Rows owned by another surface now carry
+  `read-only` and a lock icon; opening one shows a neutral note explaining that
+  the transcript is readable but new turns need a session this door owns, and
+  the send is blocked locally without a request (fork it to continue it here).
+  A 409 from that route, if one ever races the guard, is answered with the same
+  single note rather than a raw API error.
+- **Approval cards resolve again on Hermes 1.0.x.** A 1.0.2 gateway runs a
+  session authority and routes `POST /v1/runs/{id}/approval` through it, and
+  that handler accepts only the exact body `{request_id, execution_generation,
+  choice}` — a body of `{choice}` alone is refused with `400 invalid_params`,
+  whatever the choice. The plugin was sending the bare form, so every click on
+  an approval card failed with a red error, the approval stayed pending, and
+  the turn ended with no reply. The plugin now reads `GET /v1/runs/{id}` for
+  `pending_controls[].prompt_id` and `execution_generation` before posting and
+  sends the triple, falling back to `{choice}` on gateways whose projection has
+  no `pending_controls` (older servers, or an approval that already resolved) —
+  so both generations of the route work and no capability flag is needed. All
+  client-side: nothing changes on the server.
+- **Compatibility check updated for Hermes 1.0.2.** A 1.0.2 server advertises
+  one more capability flag than the check previously recognised, which made the
+  Compatibility Check report "advertises extra capabilities VSHermes does not
+  use: run_unknown_resolution". The flag marks POST
+  `/v1/runs/{id}/resolve-unknown`, the acknowledgement path for an admitted run
+  whose execution outcome was lost; it requires an admission id and execution
+  generation that this plugin never sends, and Hermes advertises it only when
+  the runner has a session authority — so it is listed as known-optional and the
+  check reports OK. Display-only: no change to how chats run, how thinking is
+  shown, or which Hermes versions are supported (the floor remains 0.20.0).
+
 ## 2.0.14 (2026-10-12)
 
 - **Compatibility check updated for Hermes 0.21.7.** A 0.21.7 server advertises
