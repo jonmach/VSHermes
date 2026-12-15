@@ -88,6 +88,7 @@ export const MANIFEST: SyncManifest = {
     reasoning_streaming: 'Model reasoning streamed on chat completions / Responses',
     session_resources: 'Session resources (per-session scoped context)',
     run_steer: 'Run steering (mid-run guidance injection)',
+    run_unknown_resolution: 'Resolving an admitted run whose execution outcome was lost',
     cors: 'CORS configuration',
   },
   featureDescriptions: {

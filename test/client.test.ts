@@ -149,7 +149,52 @@ describe('HermesClient (against contract mock)', () => {
   it('resolves an approval', async () => {
     const run = await client.createRun('hermes-agent', 'PONG');
     const res = await client.approveRun(run.run_id, 'once');
-    expect(res).toEqual({ ok: true });
+    expect(res).toEqual({
+      object: 'hermes.run.approval_response',
+      run_id: run.run_id,
+      choice: 'once',
+      resolved: 1,
+    });
+    // Pre-authority gateway: the legacy body is what it accepts, and no extra
+    // keys may be added.
+    expect(server.lastApprovalBody).toEqual({ choice: 'once' });
+  });
+
+  it('answers an approval with the authority triple when the run has a control', async () => {
+    // The user-facing symptom this guards (VSHermes 2.0.14 on Hermes 1.0.2):
+    // clicking Once sent {choice:"once"} to a gateway whose session authority
+    // requires the key set to be exactly {request_id, execution_generation,
+    // choice}, so every click returned 400 invalid_params, the approval stayed
+    // pending, and the turn ended with no output.
+    const run = await client.createRun('hermes-agent', 'PONG');
+    const res = await client.approveRun(run.run_id, 'once', {
+      kind: 'approval',
+      prompt_id: 'prompt_abc123',
+      execution_generation: 4,
+      choices: ['once', 'deny', 'session', 'always'],
+    });
+    expect(res).toEqual({ run_id: run.run_id, status: 'resolved', prompt_id: 'prompt_abc123' });
+    expect(server.lastApprovalBody).toEqual({
+      request_id: 'prompt_abc123',
+      execution_generation: 4,
+      choice: 'once',
+    });
+    // Exact key set: set equality is what the authority checks, so an extra
+    // key is a 400 just as surely as a missing one.
+    expect(Object.keys(server.lastApprovalBody ?? {}).sort()).toEqual([
+      'choice',
+      'execution_generation',
+      'request_id',
+    ]);
+  });
+
+  it('falls back to the bare choice when the control has no generation', async () => {
+    // A projection that carries a control without a generation cannot satisfy
+    // the authority — sending request_id alone would be a guaranteed 400, so
+    // the client keeps the legacy body rather than half the triple.
+    const run = await client.createRun('hermes-agent', 'PONG');
+    await client.approveRun(run.run_id, 'deny', { kind: 'approval', prompt_id: 'prompt_abc123' });
+    expect(server.lastApprovalBody).toEqual({ choice: 'deny' });
   });
 
   it('creates a run with model and session_id in the body', async () => {

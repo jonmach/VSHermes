@@ -14,6 +14,7 @@ import type {
   MessagesResponse,
   ModelLockResponse,
   ModelOptionsResponse,
+  RunControl,
   RunInfo,
   RuntimeInfo,
   SessionChatRequest,
@@ -572,13 +573,32 @@ export class HermesClient {
     });
   }
 
-  approveRun(runId: string, decision: ApprovalDecision): Promise<unknown> {
+  approveRun(runId: string, decision: ApprovalDecision, control?: RunControl | null): Promise<unknown> {
     // The API server reads the `choice` field (values: once/session/always/
     // deny) — sending `decision` made every approval fail with 400
     // "Invalid approval choice".
+    //
+    // Two server generations answer this route. A gateway with a session
+    // authority (Hermes 1.0.x, the build that advertises
+    // `run_unknown_resolution`) hands the POST to
+    // api_server_authority_runs.respond_run, which refuses unless the body's
+    // key set is EXACTLY {request_id, execution_generation, choice} — missing
+    // and extra keys both come back as HTTP 400 invalid_params, and a body of
+    // just {choice} therefore fails every time and leaves the approval
+    // pending. Older gateways take the bare {choice}. Both accept the bare
+    // form only in the old build, so the triple is sent whenever the run
+    // projection supplied a generation.
+    const body =
+      control && typeof control.execution_generation === 'number'
+        ? {
+            request_id: control.prompt_id,
+            execution_generation: control.execution_generation,
+            choice: decision,
+          }
+        : { choice: decision };
     return this.request(`/v1/runs/${encodeURIComponent(runId)}/approval`, {
       method: 'POST',
-      body: JSON.stringify({ choice: decision }),
+      body: JSON.stringify(body),
     });
   }
 

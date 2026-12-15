@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { filterSessions } from '../src/sessionFilter';
+import { filterSessions, isDrivableSource, sourceLabel } from '../src/sessionFilter';
 import type { SessionSummary } from '../src/api/types';
 
 const mk = (id: string, over: Partial<SessionSummary> = {}): SessionSummary =>
@@ -27,5 +27,39 @@ describe('filterSessions', () => {
   it('matches preview text', () => {
     const s = [mk('a', { preview: 'checking the gateway logs' })];
     expect(filterSessions(s, 'gateway logs').map((x) => x.id)).toEqual(['a']);
+  });
+
+  it('labels a terminal-owned session from either source spelling', () => {
+    // A live gateway reports `local` for CLI sessions; older builds said `cli`.
+    expect(sourceLabel('local')).toBe('terminal');
+    expect(sourceLabel('cli')).toBe('terminal');
+    expect(sourceLabel('api_server')).toBe('vsh-hermes');
+    expect(sourceLabel(undefined)).toBe('unknown');
+  });
+
+  it('finds a terminal session by its label', () => {
+    const s = [mk('local-abc', { source: 'local' }), mk('api_1', { source: 'api_server' })];
+    expect(filterSessions(s, 'terminal').map((x) => x.id)).toEqual(['local-abc']);
+  });
+});
+
+describe('isDrivableSource', () => {
+  it('accepts only sessions the API door owns', () => {
+    // gateway/session_api_turn.py refuses a run into any stored source outside
+    // api_server/bot_room with 409 permission_denied — this is that rule,
+    // client-side, so the plugin can answer before spending a request.
+    expect(isDrivableSource('api_server')).toBe(true);
+    expect(isDrivableSource('bot_room')).toBe(true);
+    expect(isDrivableSource('local')).toBe(false);
+    expect(isDrivableSource('cli')).toBe(false);
+    expect(isDrivableSource('cron')).toBe(false);
+    expect(isDrivableSource('telegram')).toBe(false);
+  });
+
+  it('does not block a session whose source is unreported', () => {
+    // Older servers omit `source`; unknown is not proof of a foreign owner, so
+    // the server stays the authority rather than the plugin guessing.
+    expect(isDrivableSource(null)).toBe(true);
+    expect(isDrivableSource(undefined)).toBe(true);
   });
 });

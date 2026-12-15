@@ -296,6 +296,26 @@ export interface RunInfo {
   status: string;
   /** Set on terminal failure (GET /v1/runs/{id} → status "failed"). */
   error?: string;
+  /** Execution generation of the run. Present only where the gateway runs a
+   *  session authority (Hermes 1.0.x); a run-control POST must echo it. */
+  execution_generation?: number;
+  /** Prompts this run is waiting on. Also authority-only — absent on older
+   *  gateways, which is the legacy control path, not an error. */
+  pending_controls?: RunControl[];
+}
+
+/** One prompt a run is waiting for (GET /v1/runs/{id} → pending_controls[]).
+ *  The authority control POSTs require exactly this prompt_id plus the
+ *  generation, so the projection is the only place a client can learn them:
+ *  the SSE approval.request event carries request_id but never the
+ *  generation. */
+export interface RunControl {
+  kind: string;
+  prompt_id: string;
+  execution_generation?: number;
+  choices?: string[];
+  command?: string;
+  description?: string;
 }
 
 /** POST /api/sessions/{id}/model — verified shape: the lock verdict lives

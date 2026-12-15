@@ -10,15 +10,8 @@
 
 import * as vscode from 'vscode';
 import type { SessionSummary } from '../api/types';
-import { filterSessions } from '../sessionFilter';
+import { filterSessions, isDrivableSource, sourceLabel } from '../sessionFilter';
 import { sessionTooltip, sessionUsage } from '../sessionFormat';
-
-/** Friendlier labels for the session source field. */
-const SOURCE_LABELS: Record<string, string> = {
-  cli: 'terminal',
-  api_server: 'vsh-hermes',
-  gateway: 'gateway',
-};
 
 export type HistoryTreeItem = SessionSectionItem | SessionTreeItem;
 
@@ -48,12 +41,16 @@ export class SessionTreeItem extends vscode.TreeItem {
     this.id = `${endpointId}:${session.id}`;
     this.tooltip = sessionTooltip(session);
     const rel = relativeTime(session.last_active);
-    const source = SOURCE_LABELS[session.source ?? ''] ?? session.source ?? '?';
+    const source = sourceLabel(session.source);
     const usage = sessionUsage(session);
     const lineage = session.end_reason === 'compression' ? ' · compressed' : '';
-    this.description = `${source} · ${session.model ?? '?'} · ${session.message_count} msgs${usage} · ${rel}${lineage}`;
+    // Sessions owned by another surface (terminal, scheduler) can be read here
+    // but never driven: the gateway refuses a run into them with 409
+    // permission_denied. Say so on the row instead of failing after a send.
+    const readOnly = isDrivableSource(session.source) ? '' : ' · read-only';
+    this.description = `${source} · ${session.model ?? '?'} · ${session.message_count} msgs${usage} · ${rel}${lineage}${readOnly}`;
     this.contextValue = 'session';
-    this.iconPath = new vscode.ThemeIcon('comment-discussion');
+    this.iconPath = new vscode.ThemeIcon(readOnly ? 'lock' : 'comment-discussion');
     // Row click opens the session — argument carries the owning endpoint so
     // the host can auto-switch servers before loading it.
     this.command = {

@@ -111,6 +111,9 @@ export class MockHermesServer {
   private sessions: MockSession[] = [];
   /** Last POST /v1/runs body — lets tests assert the client's run contract. */
   lastRunBody: Record<string, unknown> | null = null;
+  /** Last POST /v1/runs/{id}/approval body — the run-control contract
+   *  (legacy bare {choice} vs the authority triple). */
+  lastApprovalBody: Record<string, unknown> | null = null;
   baseUrl = '';
   readonly apiKey = API_KEY;
 
@@ -330,6 +333,23 @@ export class MockHermesServer {
       if (runM[2] === 'steer') {
         // Live-verified 0.20.4+ shape: accepted verdict, not the generic ok.
         this.json(res, 200, { object: 'hermes.run.steer', run_id: runM[1], accepted: true });
+        return;
+      }
+      if (runM[2] === 'approval') {
+        // Recorded so tests can assert the exact control body: a gateway with
+        // a session authority needs {request_id, execution_generation, choice}
+        // and refuses anything else with 400 invalid_params. The two server
+        // generations also answer differently (api_server_runs.py:1448 legacy
+        // vs _respond_authority_run).
+        const body = await readBody(req);
+        this.lastApprovalBody = body;
+        this.json(
+          res,
+          200,
+          body.request_id !== undefined
+            ? { run_id: runM[1], status: 'resolved', prompt_id: String(body.request_id) }
+            : { object: 'hermes.run.approval_response', run_id: runM[1], choice: body.choice, resolved: 1 },
+        );
         return;
       }
       this.json(res, 200, { ok: true });

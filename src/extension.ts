@@ -17,6 +17,7 @@ import type {
   HealthStatus,
   MessagePart,
   ModelLockResponse,
+  RunControl,
   SessionSummary,
   StreamEvent,
 } from './api/types';
@@ -42,6 +43,7 @@ import {
 import { canonicalUrl, hostLabel, isRemoteUrl, LOCAL_ENDPOINT_ID, makeEndpointId, normalizeUrl } from './endpointCore';
 import { SLASH_COMMANDS, type SlashCommandDef, type SlashHandlerId } from './slash/commands';
 import { currentServerTarget, sessionTargetFromArg, type SessionTarget } from './sessionArg';
+import { isDrivableSource, sourceLabel } from './sessionFilter';
 import { StatusBar } from './statusbar';
 import { resolveHermesEnv } from './hermesEnv';
 import { buildMessage, resolveImageMode } from './imageTransfer';
@@ -80,6 +82,12 @@ class VSHermes {
 
   private client: HermesClient | null = null;
   private sessionId: string | null = null;
+  /** Session id → the surface that owns it (`api_server`, `local`, `cron`…).
+   *  Only an `api_server` session accepts a run from this door; the gateway
+   *  refuses the rest with 409 permission_denied, so the plugin answers that
+   *  locally instead of spending a request on it. Populated on open/create,
+   *  and on demand for a session id that arrived with a send. */
+  private sessionSources = new Map<string, string | null>();
   /** Server-reported model for the current session (GET /api/sessions/{id}
    *  → session.model). Authoritative for display: survives plugin reloads
    *  and locks made by other clients (TUI). The API does NOT serialize the
@@ -1101,6 +1109,13 @@ class VSHermes {
       }
       this.postTranscript(resolved, msgs.data);
       void this.postLineageNotice(session?.session ?? null);
+      // Remember which surface owns this session: only api_server sessions
+      // accept a run from here, and the send path answers the rest locally.
+      const openedSource = session?.session.source ?? null;
+      this.sessionSources.set(resolved, openedSource);
+      if (!isDrivableSource(openedSource)) {
+        this.view.post({ type: 'sessionNote', text: notDrivableNote(openedSource) });
+      }
       this.sessionModel = this.cleanServerModel(session?.session.model);
       // chatState() applies the fallback chain — an unlocked session still
       // shows the configured default provider · model in the header.
@@ -1223,7 +1238,24 @@ class VSHermes {
         const res = await c.createSession();
         sid = res.session.id;
         this.sessionId = sid;
+        // Created through this door, so it is api_server by construction.
+        this.sessionSources.set(sid, 'api_server');
         void this.listSessions();
+      }
+      // Refuse locally before spending a request: a session owned by another
+      // surface (terminal, scheduler) can be read here but never run in. The
+      // gateway answers that with 409 permission_denied
+      // (gateway/session_api_turn.py rejects any stored source outside
+      // api_server/bot_room), which surfaced as a raw API error and a
+      // "stream ended" note on every send.
+      const source = await this.sessionSource(c, sid);
+      if (!isDrivableSource(source)) {
+        this.logInfo(
+          `send blocked: ${sid} is a ${source} session — /v1/runs accepts api_server sessions only`,
+        );
+        this.view.post({ type: 'stream:ended', sessionId: sid });
+        this.view.post({ type: 'sessionNote', text: notDrivableNote(source) });
+        return;
       }
       this.abortStream();
       // Reset stall-watchdog state for the new turn.
@@ -1284,6 +1316,18 @@ class VSHermes {
         if ((err as Error).name === 'AbortError') {
           // Intentional stop (/stop, /new, session switch) — clean end, not an error.
           this.view.post({ type: 'stream:ended', sessionId: sid });
+          return;
+        }
+        if (err instanceof HermesApiError && err.status === 409 && err.message === 'permission_denied') {
+          // The local guard above should make this unreachable; if it does
+          // happen (a source changed under us), answer in one neutral note
+          // rather than the raw API error plus a "stream ended" note.
+          this.view.post({ type: 'stream:ended', sessionId: sid });
+          this.view.post({
+            type: 'sessionNote',
+            text: notDrivableNote(this.sessionSources.get(sid) ?? null),
+          });
+          this.logInfo(`run refused for ${sid}: 409 permission_denied (not an api_server session)`);
           return;
         }
         this.view.post({ type: 'stream:ended', sessionId: sid, error: (err as Error).message });
@@ -1617,6 +1661,21 @@ class VSHermes {
     }
   }
 
+  /** The surface that owns a session: cache first (set on open and create),
+   *  then GET /api/sessions/{id}. Undefined when the lookup fails — an unknown
+   *  owner is not proof of a foreign one, so the caller lets the server decide
+   *  rather than blocking a send it cannot actually classify. */
+  private async sessionSource(
+    c: HermesClient,
+    sid: string,
+  ): Promise<string | null | undefined> {
+    if (this.sessionSources.has(sid)) return this.sessionSources.get(sid) ?? null;
+    const s = await c.getSession(sid).catch(() => null);
+    if (!s?.session) return undefined;
+    this.sessionSources.set(sid, s.session.source ?? null);
+    return s.session.source ?? null;
+  }
+
   private abortStream(): void {
     this.stopStallWatchdog();
     this.stream?.abort();
@@ -1631,7 +1690,12 @@ class VSHermes {
     }
     try {
       const c = await this.ensureClient();
-      await c.approveRun(runId, decision);
+      // A gateway with a session authority requires the exact prompt_id plus
+      // the run's execution generation. The approval card arrives over SSE
+      // without a generation, so read the run projection first — the click
+      // itself carries nothing the server will accept on its own.
+      const control = await this.pendingApprovalControl(runId, c);
+      await c.approveRun(runId, decision, control);
       this.view.postInfo(`Approval resolved: ${decision}.`);
     } catch (err) {
       // A timed-out or already-resolved approval fails with 409 (no pending
@@ -1645,6 +1709,24 @@ class VSHermes {
         return;
       }
       this.reportError(err);
+    }
+  }
+
+  /** The approval control the run is waiting on, from GET /v1/runs/{id}.
+   *  Returns null on any failure or on a gateway without a session authority
+   *  (no pending_controls), which keeps the legacy bare-{choice} body in
+   *  charge of the older path. Never throws: a failed read must not block a
+   *  click that might still be valid. */
+  private async pendingApprovalControl(
+    runId: string,
+    c: HermesClient,
+  ): Promise<RunControl | null> {
+    try {
+      const run = await c.getRun(runId);
+      const controls = run.pending_controls ?? [];
+      return controls.find((p) => p.kind === 'approval') ?? null;
+    } catch {
+      return null;
     }
   }
 
@@ -2068,6 +2150,19 @@ class VSHermes {
       this.view.post({ type: 'error', message: msg });
     }
   }
+}
+
+/** Plain-language note for a session this door cannot run a turn in. Forking
+ *  is the real escape hatch: POST /api/sessions/{id}/fork creates the child
+ *  with source api_server, so the fork is continuable here. */
+function notDrivableNote(source: string | null | undefined): string {
+  return (
+    `Read-only session — it belongs to ${sourceLabel(source)}, and Hermes only runs new turns in ` +
+    'sessions started through the API (vsh-hermes). The transcript stays readable here. ' +
+    'To continue this conversation in VSHermes, fork it — right-click it in History → Fork, or ' +
+    'run /fork (a fork closes the original as branched, which is how Hermes branches) — and the ' +
+    'fork runs here. Or start a new chat.'
+  );
 }
 
 /** Short preview of an outbound message for the log. */

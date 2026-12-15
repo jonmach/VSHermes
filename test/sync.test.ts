@@ -135,6 +135,31 @@ describe('checkSync', () => {
     expect(r.missingRequiredFeatures).not.toContain('reasoning_streaming');
   });
 
+  it('knows run_unknown_resolution — a 1.0.2+ server no longer triggers the ahead message', () => {
+    // The user-facing symptom this regression guards: on Hermes 1.0.2 the
+    // plugin showed "advertises extra capabilities VSHermes does not use:
+    // run_unknown_resolution". The flag names POST
+    // /v1/runs/{id}/resolve-unknown, which takes an admission_id plus an
+    // execution_generation to acknowledge a run whose execution outcome was
+    // lost — identifiers this plugin never sends (it only submits, streams,
+    // polls, stops, steers, and answers approvals), so it is a known optional
+    // feature and the verdict is plain ok.
+    const caps = capsWith({ features: { run_unknown_resolution: true } });
+    const r = checkSync({ ...HEALTH, version: '1.0.2' }, caps, MANIFEST, '0.1.0');
+    expect(r.status).toBe('ok');
+    expect(r.unknownFeatures).toEqual([]);
+    expect(r.presentOptionalFeatures).toContain('run_unknown_resolution');
+    expect(r.messages.join(' ')).not.toContain('extra capabilities');
+  });
+
+  it('does not require run_unknown_resolution (old servers stay ok)', () => {
+    // The mock is the 0.20.0 baseline: no run_unknown_resolution advertised,
+    // and that must NOT be treated as outdated.
+    const r = checkSync(HEALTH, MOCK_CAPABILITIES, MANIFEST, '0.1.0');
+    expect(r.status).toBe('ok');
+    expect(r.missingRequiredFeatures).not.toContain('run_unknown_resolution');
+  });
+
   it('does not require run_steer (steer is optional — old servers stay ok)', () => {
     // The mock is the 0.20.0 baseline: no run_steer advertised, and that
     // must NOT be treated as outdated — /steer just degrades gracefully.
