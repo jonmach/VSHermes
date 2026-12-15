@@ -273,6 +273,15 @@ export interface ApprovalRequestEvent extends StreamEventBase {
   message?: unknown;
 }
 
+/** The gateway is shutting down mid-turn (Hermes 1.0.x reports this instead of
+ *  letting the connection die with no explanation). */
+export interface RunInterruptedEvent extends StreamEventBase {
+  type: 'run.interrupted';
+  message?: string;
+  shutdown_requested_at?: number | null;
+}
+
+
 export type StreamEvent =
   | RunStartedEvent
   | MessageStartedEvent
@@ -287,6 +296,7 @@ export type StreamEvent =
   | StreamErrorEvent
   | RunFailedEvent
   | RunCancelledEvent
+  | RunInterruptedEvent
   | ApprovalRequestEvent;
 
 export type ApprovalDecision = 'once' | 'session' | 'always' | 'deny';
@@ -299,9 +309,19 @@ export interface RunInfo {
   /** Execution generation of the run. Present only where the gateway runs a
    *  session authority (Hermes 1.0.x); a run-control POST must echo it. */
   execution_generation?: number;
+  /** Identifies the admission that owns this run. Required, with
+   *  execution_generation, to acknowledge a run whose outcome was lost. */
+  admission_id?: string | null;
+  authority_epoch?: number;
+  /** Set while the gateway is shutting down and this run has not settled —
+   *  the turn is about to be cut short (or already has been). */
+  shutdown_requested_at?: number | null;
   /** Prompts this run is waiting on. Also authority-only — absent on older
    *  gateways, which is the legacy control path, not an error. */
   pending_controls?: RunControl[];
+  /** Client-enriched, not a wire field: true when the gateway answered a
+   *  retried Idempotency-Key with the original run (Idempotency-Replayed). */
+  replayed?: boolean;
 }
 
 /** One prompt a run is waiting for (GET /v1/runs/{id} → pending_controls[]).
@@ -368,4 +388,16 @@ export interface ToolsetInfo {
   enabled: boolean;
   configured: boolean;
   tools: string[];
+}
+
+/** Receipt returned by POST /v1/runs/{id}/resolve-unknown. `outcome` is what the
+ *  gateway decided actually happened (completed / interrupted / failed). */
+export interface RunResolution {
+  run_id: string;
+  admission_id: string;
+  status: 'terminal';
+  outcome: string;
+  authority_epoch?: number;
+  execution_generation?: number;
+  sequence?: number;
 }

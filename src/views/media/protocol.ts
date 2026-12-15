@@ -31,6 +31,9 @@ export type HostMessage =
   | { type: 'error'; message: string }
   | { type: 'steerResult'; note: string; runId: string }
   | { type: 'sessionNote'; text: string }
+  /** A one-button ask from the host (today: acknowledging a run whose outcome
+   *  was lost). The webview posts `actionClick` with the same id back. */
+  | { type: 'action'; id: string; text: string; label: string }
   | { type: 'model'; model: string | null; provider?: string | null }
   | { type: 'fileResults'; query: string; files: FileEntry[] }
   | { type: 'insertTokens'; tokens: string[] }
@@ -56,6 +59,7 @@ export type WebviewMessage =
   | { type: 'stop' }
   | { type: 'steer'; note: string }
   | { type: 'approve'; decision: ApprovalDecision }
+  | { type: 'actionClick'; id: string }
   | { type: 'setModel'; model: string; provider?: string }
   | { type: 'chooseModel' }
   | { type: 'skills' }

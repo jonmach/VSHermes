@@ -9,6 +9,7 @@
 import * as vscode from 'vscode';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { HermesApiError, HermesClient, StreamHandle } from './api/client';
 import { checkSync, MANIFEST, SyncReport } from './api/sync';
 import type {
@@ -18,6 +19,7 @@ import type {
   MessagePart,
   ModelLockResponse,
   RunControl,
+  RunInfo,
   SessionSummary,
   StreamEvent,
 } from './api/types';
@@ -44,6 +46,8 @@ import { canonicalUrl, hostLabel, isRemoteUrl, LOCAL_ENDPOINT_ID, makeEndpointId
 import { SLASH_COMMANDS, type SlashCommandDef, type SlashHandlerId } from './slash/commands';
 import { currentServerTarget, sessionTargetFromArg, type SessionTarget } from './sessionArg';
 import { isDrivableSource, sourceLabel } from './sessionFilter';
+import { classifyPendingRun, type PendingRun } from './pendingRun';
+import { RunStore } from './runStore';
 import { StatusBar } from './statusbar';
 import { resolveHermesEnv } from './hermesEnv';
 import { buildMessage, resolveImageMode } from './imageTransfer';
@@ -71,6 +75,8 @@ export function activate(context: vscode.ExtensionContext): VSHermes {
  * episode (reset when a real event arrives).
  */
 const STALL_GRIND_MS = 45_000;
+/** File-backed record of the last session, the in-flight run and model locks.
+ *  Not Memento: see src/runStore.ts for why. */
 const STALL_CHECK_MS = 5_000;
 
 class VSHermes {
@@ -99,7 +105,13 @@ class VSHermes {
    *  model a run would actually use. */
   private defaultSelection: { model: string | null; provider: string | null } | null = null;
   private activeRunId: string | null = null;
+  /** Idempotency key of the submission in flight: written to the pending-run
+   *  record so a reload can find this turn again. */
+  private submitKey: string | null = null;
   private stream: StreamHandle | null = null;
+  /** Runs whose outcome was lost and that the user has been offered to
+   *  acknowledge: card id → the two ids the gateway validates. */
+  private readonly acks = new Map<string, { runId: string; admissionId: string; generation: number }>();
   /**
    * Stall watchdog state. Events update lastEventAt; a periodic check posts
    * `stream:stalled` once per episode (45s without events) so the webview
@@ -134,6 +146,10 @@ class VSHermes {
    *  transcript with an identical note on every send. */
   private lastTrimNoteKey: string | null = null;
   private readonly log = vscode.window.createOutputChannel('VSHermes');
+  /** Tail of what this window logged. The real OutputChannel cannot be read
+   *  back, so diagnostics would otherwise show an empty block. */
+  private readonly recent: string[] = [];
+  private readonly store: RunStore;
 
   /** Observable test surface — exposed via extension.exports. */
   get lastSyncReport(): SyncReport | null {
@@ -148,6 +164,10 @@ class VSHermes {
 
   constructor(context: vscode.ExtensionContext) {
     this.context = context;
+    this.store = new RunStore(context.globalStorageUri?.fsPath ?? context.extensionPath);
+    // Read the record before anything can ask for it; failures are silent and
+    // leave an empty record, which is the same as a first run.
+    void this.store.load();
     this.statusBar = new StatusBar('vsh.hermes.focusChat');
     this.view = new ChatViewProvider(context.extensionUri);
     this.history = new HistoryProvider({
@@ -211,18 +231,22 @@ class VSHermes {
       vscode.commands.registerCommand('vsh.hermes.copyConversation', () => void this.copyConversation()),
       vscode.commands.registerCommand('vsh.hermes.attachFiles', () => void this.attachFiles()),
       vscode.commands.registerCommand('vsh.hermes.endpoints', () => this.focusEndpoints()),
+      vscode.commands.registerCommand('vsh.hermes.diagnostics', () => void this.copyDiagnostics()),
     );
 
     this.statusBar.connecting();
     this.lastBaseUrl = getBaseUrl();
-    this.log.appendLine(`VSHermes ${this.pluginVersion} activating… baseUrl=${getBaseUrl()}`);
+    this.logInfo(`VSHermes ${this.pluginVersion} activating… baseUrl=${getBaseUrl()}`);
     this.startHealthPolling();
     this.startTranscriptPolling();
     void this.connectAndSync();
   }
 
   private logInfo(msg: string): void {
-    this.log.appendLine(`[${new Date().toISOString().slice(11, 19)}] ${msg}`);
+    const line = `[${new Date().toISOString().slice(11, 19)}] ${msg}`;
+    this.log.appendLine(line);
+    this.recent.push(line);
+    if (this.recent.length > 50) this.recent.shift();
   }
 
   private get pluginVersion(): string {
@@ -1109,6 +1133,7 @@ class VSHermes {
       }
       this.postTranscript(resolved, msgs.data);
       void this.postLineageNotice(session?.session ?? null);
+      void this.rememberSession(resolved);
       // Remember which surface owns this session: only api_server sessions
       // accept a run from here, and the send path answers the rest locally.
       const openedSource = session?.session.source ?? null;
@@ -1121,8 +1146,78 @@ class VSHermes {
       // shows the configured default provider · model in the header.
       this.view.post(this.chatState());
       this.focusChat();
+      // A run that was live when this window reloaded: attach to it instead of
+      // pretending the turn vanished.
+      await this.resumePendingRun(resolved, c);
     } catch (err) {
       this.reportError(err);
+    }
+  }
+
+  /** A record left by a previous window: ask the gateway whether that run is
+   *  still live. Live → attach to its events and keep rendering; anything
+   *  terminal → drop the record and let the transcript refresh show the result.
+   *  Never throws: a failed probe must not block opening a session. */
+  private async resumePendingRun(sid: string, c: HermesClient): Promise<boolean> {
+    const rec = await this.store.pending(sid);
+    if (!rec) return false;
+    const action = classifyPendingRun(rec, Date.now());
+    this.logInfo(`pending run for ${sid}: ${action} (run ${rec.runId ?? 'none'})`);
+    if (action !== 'reattach' || !rec.runId) {
+      // 'replay' (no run id was ever recorded) is not wired yet: the safe move
+      // is to forget it rather than resubmit a turn that may already have run.
+      await this.clearPendingRun(sid);
+      return false;
+    }
+    try {
+      const run = await c.getRun(rec.runId);
+      if (run.status === 'unknown') {
+        // The gateway restarted mid-turn while this window was closed: the run
+        // is not terminal, but it has no stream to attach to. Offer the
+        // acknowledgement instead of dropping the turn without a word.
+        this.offerUnknownResolution(run);
+        await this.clearPendingRun(sid);
+        return false;
+      }
+      if (run.status !== 'running' && run.status !== 'waiting_for_approval') {
+        await this.clearPendingRun(sid);
+        return false;
+      }
+      this.activeRunId = rec.runId;
+      this.submitKey = rec.key;
+      this.lastEventAt = Date.now();
+      this.stallNotified = false;
+      this.sawStreamDone = false;
+      // The webview learns "a run is live" from run.started (it flips the Send
+      // button to Stop and anchors failure notes to the last user message).
+      // Post it here rather than through onStreamEvent so the record we just
+      // read is not rewritten.
+      this.view.post({
+        type: 'stream',
+        event: { type: 'run.started', run_id: rec.runId, session_id: sid } as unknown as StreamEvent,
+      });
+      this.stream = c.attachRun(rec.runId, sid, (ev) => this.onStreamEvent(ev));
+      this.startStallWatchdog();
+      this.logInfo(`reattached to ${rec.runId} (status ${run.status})`);
+      this.view.post({
+        type: 'sessionNote',
+        text: 'Reconnected to the run that was already in progress.',
+      });
+      if (run.status === 'waiting_for_approval') {
+        // Rebuild the card from the projection: same prompt_id + generation the
+        // approval answer path reads (2.0.15), so the click works after a reload.
+        const control = await this.pendingApprovalControl(rec.runId, c);
+        if (control) {
+          this.view.post({
+            type: 'stream',
+            event: { type: 'approval.request', ...control } as unknown as StreamEvent,
+          });
+        }
+      }
+      return true;
+    } catch {
+      await this.clearPendingRun(sid);
+      return false;
     }
   }
 
@@ -1138,7 +1233,7 @@ class VSHermes {
     try {
       const c = await this.ensureClient();
       await c.deleteSession(target);
-      await this.context.globalState.update(this.lockKey(target), undefined);
+      await this.store.setLock(target, undefined);
       if (this.sessionId === target) {
         this.sessionId = null;
         this.sessionModel = null;
@@ -1238,6 +1333,7 @@ class VSHermes {
         const res = await c.createSession();
         sid = res.session.id;
         this.sessionId = sid;
+        void this.rememberSession(sid);
         // Created through this door, so it is api_server by construction.
         this.sessionSources.set(sid, 'api_server');
         void this.listSessions();
@@ -1298,6 +1394,13 @@ class VSHermes {
       // Runs-based transport: the approval-capable surface on stock Hermes.
       // The adapter normalizes the runs SSE stream to the same events the
       // webview already consumes (incl. a synthesized `done`).
+      //
+      // Record the submission BEFORE it leaves the process: the key makes a
+      // repeated send replay the same run instead of starting a second turn,
+      // and the record is what a reloaded window uses to find the run again.
+      const submitKey = randomUUID();
+      this.submitKey = submitKey;
+      await this.savePendingRun({ key: submitKey, sessionId: sid, runId: null, startedAt: Date.now() });
       this.stream = c.runChatStream(
         sid,
         runModel,
@@ -1307,6 +1410,7 @@ class VSHermes {
         undefined,
         undefined,
         history,
+        submitKey,
       );
       this.startStallWatchdog();
       try {
@@ -1342,15 +1446,17 @@ class VSHermes {
       // the user sees what happened instead of a silent non-response.
       if (!this.sawStreamDone) {
         const runId = this.activeRunId;
-        this.view.post({
-          type: 'stream:ended',
-          sessionId: sid,
-          error: runId
-            ? 'The connection to the gateway was lost before the run finished. Check the gateway logs or try again.'
-            : 'The stream ended without a response. Check the gateway logs or try again.',
-        });
+        this.view.post({ type: 'stream:ended', sessionId: sid });
         if (runId) {
-          void this.reconcileRunStatus(runId);
+          // The run status is the only authority on what actually happened —
+          // it can now distinguish a restart ("interrupted") from a failure,
+          // so the generic "connection lost" sentence is only the fallback.
+          void this.reconcileRunStatus(runId, { streamDropped: true });
+        } else {
+          this.view.post({
+            type: 'error',
+            message: 'The stream ended without a response. Check the gateway logs or try again.',
+          });
         }
         return;
       }
@@ -1362,6 +1468,59 @@ class VSHermes {
     }
   }
 
+  /** A run whose outcome was lost is NOT terminal: the gateway holds later
+   *  turns in that session until it is acknowledged. Offer that as one button
+   *  instead of a dead-end note, and only where the server advertises it. */
+  private offerUnknownResolution(run: RunInfo): void {
+    if (!this.caps?.features?.run_unknown_resolution) return;
+    if (!run.admission_id || typeof run.execution_generation !== 'number') return;
+    const id = `resolve-unknown:${run.run_id}`;
+    this.acks.set(id, {
+      runId: run.run_id,
+      admissionId: run.admission_id,
+      generation: run.execution_generation,
+    });
+    this.view.post({
+      type: 'action',
+      id,
+      label: 'Acknowledge',
+      text:
+        'This turn was interrupted when the gateway restarted, so its outcome was lost — ' +
+        'it may have finished, or not started. The gateway holds new turns in this session ' +
+        'until it is acknowledged.',
+    });
+  }
+
+  private async acknowledgeUnknown(id: string): Promise<void> {
+    const target = this.acks.get(id);
+    if (!target) return;
+    try {
+      const c = await this.ensureClient();
+      const receipt = await c.resolveUnknownRun(target.runId, target.admissionId, target.generation);
+      this.acks.delete(id);
+      const outcome =
+        receipt.outcome === 'completed'
+          ? 'it had completed'
+          : receipt.outcome === 'interrupted'
+            ? 'it was interrupted'
+            : `the gateway recorded "${receipt.outcome}"`;
+      this.view.post({
+        type: 'sessionNote',
+        text: `Acknowledged: ${outcome}. This session accepts new turns again.`,
+      });
+      this.logInfo(`resolve-unknown ${target.runId}: ${receipt.outcome}`);
+      // The transcript is the authority on what that turn left behind.
+      const sid = this.sessionId;
+      if (sid) this.postTranscript(sid, (await c.fetchAllMessages(sid)).data);
+    } catch (err) {
+      this.view.post({
+        type: 'info',
+        text: `Could not acknowledge that run: ${(err as Error).message}`,
+      });
+      this.logInfo(`resolve-unknown failed for ${target.runId}: ${(err as Error).message}`);
+    }
+  }
+
   private onStreamEvent(event: StreamEvent): void {
     this.lastEventAt = Date.now();
     // Any real event is progress — a previously shown stall note is stale.
@@ -1369,12 +1528,36 @@ class VSHermes {
     if (event.type === 'run.started' && event.run_id) {
       this.activeRunId = event.run_id;
       this.logInfo(`run started: ${event.run_id}`);
+      // Stamp the run id onto the record so a reload can reattach to it.
+      const sid = event.session_id ?? this.sessionId ?? '';
+      if (this.submitKey && sid) {
+        void this.savePendingRun({
+          key: this.submitKey,
+          sessionId: sid,
+          runId: event.run_id,
+          startedAt: Date.now(),
+        });
+      }
     } else if (event.type === 'run.completed' || event.type === 'run.cancelled') {
-      // The run is over — a late /steer must not hit a stale id.
+      // The run is over — a late /steer must not hit a stale id, and a reload
+      // must not try to reattach to a finished turn.
       this.activeRunId = null;
+      this.submitKey = null;
+      void this.clearPendingRun(event.session_id ?? this.sessionId ?? '');
     }
-    if (event.type === 'done') {
+    if (event.type === 'done' || event.type === 'run.interrupted') {
+      // Both are the server's own terminal word: the stream is over, so the
+      // drop-reconcile must not talk over them with a second explanation.
       this.sawStreamDone = true;
+    }
+    if (event.type === 'run.interrupted') {
+      this.view.post({
+        type: 'sessionNote',
+        text:
+          'The gateway was restarted while this turn was running, so the turn was interrupted. ' +
+          'Anything it had already produced is in the transcript; send again to retry.',
+      });
+      this.logInfo(`run ${event.run_id ?? this.activeRunId ?? '?'}: run.interrupted on the stream`);
     }
     this.view.post({ type: 'stream', event });
   }
@@ -1409,26 +1592,79 @@ class VSHermes {
    * the run status endpoint retains terminal status for an hour, so a
    * failed run's error can still be surfaced even though the stream died.
    */
-  private async reconcileRunStatus(runId: string): Promise<void> {
+  private async reconcileRunStatus(runId: string, opts: { streamDropped?: boolean } = {}): Promise<void> {
     try {
       const c = await this.ensureClient();
       const run = await c.getRun(runId);
-      if (run.status === 'failed') {
+      const settled =
+        run.status === 'completed' ||
+        run.status === 'failed' ||
+        run.status === 'cancelled' ||
+        run.status === 'interrupted';
+      switch (run.status) {
+        case 'failed':
+          this.view.post({
+            type: 'error',
+            message: `The run failed on the gateway: ${run.error ?? 'unknown error'}`,
+          });
+          break;
+        case 'unknown':
+          // Not terminal: the gateway holds this session's turns until it is
+          // acknowledged.
+          this.offerUnknownResolution(run);
+          break;
+        case 'interrupted':
+          // 1.0.x says so explicitly when a shutdown cut the turn short.
+          this.view.post({
+            type: 'sessionNote',
+            text:
+              'The gateway was restarted while this turn was running, so the turn was interrupted. ' +
+              'Anything it had already produced is in the transcript; send again to retry.',
+          });
+          this.logInfo(`run ${runId} reported interrupted (gateway shutdown)`);
+          break;
+        case 'completed':
+          if (opts.streamDropped) {
+            // The answer landed after the stream died: put it on screen rather
+            // than leaving the user with a connection error and no result.
+            const sid = this.sessionId;
+            if (sid) this.postTranscript(sid, (await c.fetchAllMessages(sid)).data);
+            this.view.post({
+              type: 'sessionNote',
+              text: 'The turn finished on the gateway after the stream dropped — the transcript has been refreshed.',
+            });
+          }
+          break;
+        case 'running':
+          this.view.post({
+            type: 'info',
+            text:
+              typeof run.shutdown_requested_at === 'number'
+                ? 'The gateway is shutting down — this turn may be cut short.'
+                : 'The run is still active on the gateway — use Stop to cancel it.',
+          });
+          if (typeof run.shutdown_requested_at === 'number') {
+            this.logInfo(`run ${runId}: gateway shutdown requested while still running`);
+          }
+          break;
+        default:
+          if (opts.streamDropped) {
+            this.view.post({
+              type: 'error',
+              message: 'The connection to the gateway was lost before the run finished. Check the gateway logs or try again.',
+            });
+          }
+          break;
+      }
+      if (settled) this.logInfo(`reconciled ${runId}: ${run.status}`);
+    } catch {
+      // The gateway itself is unreachable — say the only thing that is true.
+      if (opts.streamDropped) {
         this.view.post({
           type: 'error',
-          message: `The run failed on the gateway: ${run.error ?? 'unknown error'}`,
-        });
-      } else if (run.status === 'running') {
-        this.view.post({
-          type: 'info',
-          text: 'The run is still active on the gateway — use Stop to cancel it.',
+          message: 'The connection to the gateway was lost before the run finished, and its status could not be read.',
         });
       }
-      // 'completed' / 'cancelled': nothing to add; the transcript refresh
-      // (or the user's own stop) covers it.
-    } catch {
-      // Reconciliation is best-effort — the generic stream:ended note above
-      // already told the user the connection was lost.
     }
   }
 
@@ -1546,10 +1782,11 @@ class VSHermes {
   private async adoptCompressionChild(oldId: string, newId: string): Promise<void> {
     const lock = this.sessionLockFor(oldId);
     if (lock) {
-      await this.context.globalState.update(this.lockKey(newId), lock);
-      await this.context.globalState.update(this.lockKey(oldId), undefined);
+      await this.store.setLock(newId, lock);
+      await this.store.setLock(oldId, undefined);
     }
     this.sessionId = newId;
+    void this.rememberSession(newId);
     this.view.post(this.chatState());
   }
 
@@ -1694,7 +1931,18 @@ class VSHermes {
       // the run's execution generation. The approval card arrives over SSE
       // without a generation, so read the run projection first — the click
       // itself carries nothing the server will accept on its own.
+      //
+      // `null` means the projection HAS the control list and the approval is
+      // not in it: already answered (a replayed card), or timed out. Sending
+      // anything then is a guaranteed 400, so say so instead of making a
+      // request the server can only refuse.
       const control = await this.pendingApprovalControl(runId, c);
+      if (control === null) {
+        this.view.postInfo(
+          'This approval is no longer active — it timed out or was already resolved.',
+        );
+        return;
+      }
       await c.approveRun(runId, decision, control);
       this.view.postInfo(`Approval resolved: ${decision}.`);
     } catch (err) {
@@ -1712,19 +1960,23 @@ class VSHermes {
     }
   }
 
-  /** The approval control the run is waiting on, from GET /v1/runs/{id}.
-   *  Returns null on any failure or on a gateway without a session authority
-   *  (no pending_controls), which keeps the legacy bare-{choice} body in
-   *  charge of the older path. Never throws: a failed read must not block a
-   *  click that might still be valid. */
+  /**
+   * The run's pending approval control, read from GET /v1/runs/{id}.
+   *   a control  → post the {request_id, execution_generation, choice} triple
+   *   undefined  → the gateway has no pending_controls field at all (pre-1.0),
+   *                so the legacy {choice} body is the right one
+   *   null       → the gateway HAS the list and this approval is not in it:
+   *                already answered or timed out, nothing to send
+   * Never throws: a failed read must not block a click that might still be valid.
+   */
   private async pendingApprovalControl(
     runId: string,
     c: HermesClient,
-  ): Promise<RunControl | null> {
+  ): Promise<RunControl | null | undefined> {
     try {
       const run = await c.getRun(runId);
-      const controls = run.pending_controls ?? [];
-      return controls.find((p) => p.kind === 'approval') ?? null;
+      if (run.pending_controls === undefined) return undefined;
+      return run.pending_controls.find((p) => p.kind === 'approval') ?? null;
     } catch {
       return null;
     }
@@ -1739,18 +1991,92 @@ class VSHermes {
   // that session. Persisted per session in globalState so the lock survives
   // window reloads.
 
-  private lockKey(sessionId: string): string {
-    return `vsh.sessionLock.${sessionId}`;
+
+  // ── in-flight run record ──────────────────────────────────────────
+
+  /** Remember a submitted turn. Survives a window reload, which is the whole
+   *  point: without it the controller forgets a live run on restart. */
+  private async savePendingRun(rec: PendingRun): Promise<void> {
+    await this.store.setPending(rec);
+  }
+
+  private async clearPendingRun(sessionId: string): Promise<void> {
+    await this.store.clearPending(sessionId);
+  }
+
+  /** Remember which session is open, so a reloaded window can come back to it. */
+  private async rememberSession(sessionId: string): Promise<void> {
+    await this.store.setLastSession(sessionId);
+  }
+
+  /** Reopen the session that was open when the window reloaded. Silent when it
+   *  is gone (deleted, or another machine): the empty panel is the honest
+   *  state, not an error note. An in-flight run rides on this — without a
+   *  session open there is no surface to reattach to. */
+  private async restoreLastSession(): Promise<void> {
+    const sid = await this.store.lastSession();
+    if (!sid || this.sessionId) return;
+    try {
+      const c = await this.ensureClient();
+      await c.getSession(sid);
+    } catch {
+      this.logInfo(`last session ${sid} is gone — starting empty`);
+      await this.store.setLastSession(undefined);
+      return;
+    }
+    this.logInfo(`restoring last session ${sid}`);
+    await this.openSession(sid);
+  }
+
+  /** If the record cannot be saved, say so once — a silent failure here is
+   *  indistinguishable from a feature that was never implemented. */
+  private async checkStateWritable(): Promise<void> {
+    const err = await this.store.probe();
+    if (!err) return;
+    const text =
+      `VSHermes can't save its session record at ${this.store.file} (${err}). ` +
+      'A window reload will not restore the open session or a running turn.';
+    this.logInfo(text);
+    this.view.post({ type: 'info', text });
+  }
+
+  /** Copy the facts a support question actually needs. Copy, not a modal: it
+   *  is meant to be pasted, and it must not block the panel. */
+  private async copyDiagnostics(): Promise<void> {
+    const snap = await this.store.snapshot();
+    const pending = Object.entries(snap.pending).map(([sid2, r]) => `${sid2} → ${r.runId ?? 'submitting'}`).join(', ');
+    const lines = [
+      `VSHermes ${this.pluginVersion} · ${vscode.env.appName}`,
+      `gateway: ${getBaseUrl()} · ${this.health ? `hermes ${this.health.version}` : 'health unknown'}`,
+      `capabilities: ${this.caps ? `${this.caps.features.length} features` : 'not read'}`,
+      `sync: ${this.syncReport?.status ?? 'not run'}`,
+      `session: ${this.sessionId ?? '(none)'}${this.sessionId ? ` · source ${this.sessionSources.get(this.sessionId) ?? 'unknown'}` : ''}`,
+      `live run: ${this.activeRunId ?? '(none)'}`,
+      `record file: ${snap.file}`,
+      `record error: ${snap.lastError ?? 'none'}`,
+      `record: lastSession=${snap.lastSession ?? '-'} · pending=${pending || 'none'} · locks=${Object.keys(snap.locks).length}`,
+      '--- log ---',
+      ...this.logLines(20),
+    ];
+    const text = lines.join('\n');
+    await vscode.env.clipboard.writeText(text);
+    this.logInfo('diagnostics copied to clipboard');
+    this.view.post({ type: 'info', text: 'Diagnostics copied to the clipboard.' });
+  }
+
+  /** The tail of this window's own log, for the diagnostics block. */
+  private logLines(n: number): string[] {
+    return this.recent.slice(-n);
   }
 
   private sessionLockFor(sessionId: string): { model: string; provider: string } | null {
-    return this.context.globalState.get<{ model: string; provider: string }>(this.lockKey(sessionId)) ?? null;
+    return this.store.lockSync(sessionId) ?? null;
   }
 
   private async rememberSessionLock(sessionId: string, res: ModelLockResponse): Promise<void> {
     const { model = '', provider = '' } = res.runtime ?? {};
     if (!model && !provider) return;
-    await this.context.globalState.update(this.lockKey(sessionId), { model, provider });
+    await this.store.setLock(sessionId, { model, provider });
   }
 
   /** Provider for the display badge — only when it belongs to the model
@@ -1890,6 +2216,10 @@ class VSHermes {
         void this.refreshDefaultSelection();
         void this.listSessions();
         if (getCheckSyncOnStartup()) void this.runSyncCheck(false);
+        // Come back to the session that was open before the reload — without
+        // it the panel starts empty and a live run has no surface to return to.
+        void this.checkStateWritable();
+        void this.restoreLastSession();
         break;
       case 'send':
         this.logInfo(
@@ -1915,6 +2245,9 @@ class VSHermes {
       case 'steer':
         this.logInfo(`steer received (note: ${msg.note.length} chars)`);
         await this.steer(msg.note);
+        break;
+      case 'actionClick':
+        await this.acknowledgeUnknown(msg.id);
         break;
       case 'approve':
         await this.approve(msg.decision);

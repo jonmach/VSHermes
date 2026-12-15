@@ -3,6 +3,7 @@ src/**
 test/**
 dist/test/**
 dist/src/**
+dist/harness/**
 esbuild.mjs
 tsconfig.json
 vitest.config.*
@@ -11,6 +12,7 @@ node_modules/**
 .gitignore
 .github/**
 images/**
+docs/**
 todo.txt
 issues.txt
 **/*.map

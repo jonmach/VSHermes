@@ -1548,6 +1548,18 @@ describe('webview bundle (dist/media/chat.js)', () => {
     expect(sendBtn.textContent).toBe('➤');
   });
 
+  it('treats run.interrupted as the end of the turn, not as a hang', () => {
+    const { dom, post, sendBtn } = bootWebview();
+    post({ type: 'stream', event: { type: 'run.started' } } as unknown as HostMsg);
+    // While streaming the button is the Stop control (title carries the verb).
+    expect(sendBtn.title).toBe('Stop');
+    post({ type: 'stream', event: { type: 'run.interrupted', message: 'gateway shutdown' } } as unknown as HostMsg);
+    const messages = dom.window.document.getElementById('messages')!;
+    // Back to Send, and no red verdict invented from a restart.
+    expect(sendBtn.title).toBe('Send');
+    expect(messages.querySelector('.error-note')).toBeNull();
+  });
+
   it('notes a cancelled run without an error style', () => {
     const { dom, post } = bootWebview();
     post({ type: 'stream', event: { type: 'run.started' } } as unknown as HostMsg);
@@ -1586,7 +1598,38 @@ describe('webview bundle (dist/media/chat.js)', () => {
     expect(messages.querySelector('.info-note')).toBeNull();
   });
 
-  it('persists a stall note still showing at stream end as a neutral, copyable note', () => {
+  it('offers one button for a lost outcome, and sends one acknowledgement', () => {
+    const { dom, post, sent } = bootWebview();
+    post({
+      type: 'action',
+      id: 'resolve-unknown:run_x',
+      label: 'Acknowledge',
+      text: 'This turn was interrupted when the gateway restarted.',
+    } as unknown as HostMsg);
+    const messages = dom.window.document.getElementById('messages')!;
+    const note = messages.querySelector('.action-note');
+    expect(note).not.toBeNull();
+    expect(note!.textContent).toContain('interrupted when the gateway restarted');
+    const btn = note!.querySelector('button') as HTMLButtonElement;
+    expect(btn.textContent).toBe('Acknowledge');
+
+    btn.click();
+    btn.click(); // a double-click must not send two acknowledgements
+    const clicks = sent.filter((m) => (m as { type: string }).type === 'actionClick');
+    expect(clicks).toHaveLength(1);
+    expect((clicks[0] as unknown as { id: string }).id).toBe('resolve-unknown:run_x');
+  });
+
+  it('replaces a previous action card instead of stacking them', () => {
+    const { dom, post } = bootWebview();
+    post({ type: 'action', id: 'a1', label: 'Acknowledge', text: 'first' } as unknown as HostMsg);
+    post({ type: 'action', id: 'a2', label: 'Acknowledge', text: 'second' } as unknown as HostMsg);
+    const messages = dom.window.document.getElementById('messages')!;
+    expect(messages.querySelectorAll('.action-note')).toHaveLength(1);
+    expect(messages.querySelector('.action-note')!.textContent).toContain('second');
+  });
+
+  it('drops the stall note when the run finishes — a finished run is not still working', () => {
     const { dom, post } = bootWebview();
     const base = {
       type: 'state',
@@ -1611,26 +1654,37 @@ describe('webview bundle (dist/media/chat.js)', () => {
     post({ type: 'stream', event: { type: 'run.started' } } as unknown as HostMsg);
     post({ type: 'stream:stalled' } as unknown as HostMsg);
     const messages = dom.window.document.getElementById('messages')!;
-    // A terminal event (done) is not progress — the note stays up.
-    post({ type: 'stream', event: { type: 'done' } } as unknown as HostMsg);
     expect(messages.querySelector('.info-note')?.textContent).toContain('Still working');
+
+    // The run ends while the note is up: it must go, not be written down.
+    post({ type: 'stream', event: { type: 'done' } } as unknown as HostMsg);
+    expect(messages.querySelector('.info-note')).toBeNull();
+
     post({ type: 'stream:ended', sessionId: 's1' } as unknown as HostMsg);
-    const note = messages.querySelector('.info-note');
-    expect(note).not.toBeNull();
-    expect(note!.textContent).toContain('Still working');
+    expect(messages.querySelector('.info-note')).toBeNull();
     expect(messages.querySelector('.error-note')).toBeNull();
-    // Survives the post-run transcript rebuild (host re-posts messages),
-    // still anchored under the user message that triggered the run.
+
+    // And it must not reappear through the post-run transcript rebuild.
     post({
       type: 'messages',
       sessionId: 's1',
       messages: [{ role: 'user', content: 'first message' }],
     } as unknown as HostMsg);
-    const rebuilt = messages.querySelector('.info-note');
-    expect(rebuilt).not.toBeNull();
-    expect(rebuilt!.textContent).toContain('Still working');
-    const user = Array.from(messages.querySelectorAll('.msg.user .bubble'))[0];
-    expect(user!.textContent).toBe('first message');
-    expect(rebuilt!.previousElementSibling?.textContent).toContain('first message');
+    expect(messages.querySelector('.info-note')).toBeNull();
+    const text = messages.textContent ?? '';
+    expect(text).not.toContain('Still working');
+    expect(text).toContain('first message');
+  });
+
+  it('keeps a stall note off the transcript when the stream drops mid-run', () => {
+    const { dom, post } = bootWebview();
+    post({ type: 'stream', event: { type: 'run.started' } } as unknown as HostMsg);
+    post({ type: 'stream:stalled' } as unknown as HostMsg);
+    post({ type: 'stream:ended', sessionId: 's1', error: 'connection lost' } as unknown as HostMsg);
+    const messages = dom.window.document.getElementById('messages')!;
+    // The error note explains what happened; a stale "Still working" next to it
+    // would contradict it.
+    expect(messages.querySelector('.error-note')?.textContent).toContain('connection lost');
+    expect(messages.textContent ?? '').not.toContain('Still working');
   });
 });

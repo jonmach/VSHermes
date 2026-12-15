@@ -204,6 +204,7 @@ const state: {
    * Removed when real progress arrives; persisted as a neutral note if
    * still showing when the stream ends. */
   stallNote: HTMLElement | null;
+  actionNote: HTMLElement | null;
   chips: string[];
   approval: unknown | null;
   slashIndex: number;
@@ -252,6 +253,7 @@ const state: {
   persistentNotes: [],
   activeUserOrdinal: null,
   stallNote: null,
+  actionNote: null,
   chips: [],
   approval: null,
   slashIndex: 0,
@@ -570,6 +572,37 @@ function showStallNote(): void {
   scrollBottom();
 }
 
+/** A one-button ask from the host. Rendered as a neutral note with a button,
+ *  not a modal: it is an offer to unblock a session, not a verdict, and it must
+ *  not trap the panel. The button disables itself on click so a double-click
+ *  cannot send two acknowledgements. */
+function showActionNote(msg: { id: string; text: string; label: string }): void {
+  clearActionNote();
+  const el = document.createElement('div');
+  el.className = 'info-note action-note';
+  const text = document.createElement('span');
+  text.textContent = msg.text;
+  const btn = document.createElement('button');
+  btn.className = 'action-btn';
+  btn.textContent = msg.label;
+  btn.addEventListener('click', () => {
+    btn.disabled = true;
+    btn.textContent = 'Sent…';
+    post({ type: 'actionClick', id: msg.id });
+  });
+  el.appendChild(text);
+  el.appendChild(btn);
+  messagesEl.appendChild(el);
+  state.actionNote = el;
+  scrollBottom();
+}
+
+function clearActionNote(): void {
+  if (!state.actionNote) return;
+  state.actionNote.remove();
+  state.actionNote = null;
+}
+
 function clearStallNote(): void {
   if (!state.stallNote) return;
   state.stallNote.remove();
@@ -582,6 +615,7 @@ function clearStallNote(): void {
 function isTerminalStreamEvent(ev: StreamEvent): boolean {
   return (
     ev.type === 'done' ||
+    ev.type === 'run.interrupted' ||
     ev.type === 'run.completed' ||
     ev.type === 'run.failed' ||
     ev.type === 'run.cancelled' ||
@@ -1027,7 +1061,9 @@ function renderSyncBanner(report: SyncReport | null): void {
 function onStreamEvent(ev: StreamEvent): void {
   // Real progress drops a previously shown stall note; terminal events
   // leave it up so stream:ended can persist it (see showStallNote).
-  if (!isTerminalStreamEvent(ev)) clearStallNote();
+  // Any event — progress or the terminal one — settles the status. A run that
+  // has finished is not "still working", so the note goes with the last event.
+  clearStallNote();
   switch (ev.type) {
     case 'run.started':
       state.streaming = true;
@@ -1152,6 +1188,13 @@ function onStreamEvent(ev: StreamEvent): void {
           if (idx >= 0) state.usageByTurn.set(idx, ev.usage);
         }
       }
+      dismissStaleApproval();
+      break;
+    case 'run.interrupted':
+      // The gateway shut down mid-turn: the turn is over, so the panel must go
+      // back to Send and any permission card it was waiting on is dead.
+      state.streaming = false;
+      updateRunUi();
       dismissStaleApproval();
       break;
     case 'done':
@@ -1605,13 +1648,10 @@ function onHostMessage(msg: HostMessage): void {
       break;
     case 'stream:ended':
       state.streaming = false;
-      // A stall note still showing at stream end must not vanish — the
-      // host re-posts the transcript after the run (renderMessages rebuild)
-      // and the transient element would be wiped. Persist it as a neutral,
-      // copyable note anchored to the run's user message.
-      if (state.stallNote) {
-        addPersistentNote(state.stallNote.textContent ?? '', false, state.activeUserOrdinal);
-      }
+      // The stall note is a live status, not a finding: once the stream is
+      // over it is stale whatever the outcome, so it is dropped. Writing it
+      // into the transcript left "Still working…" on finished runs, which is
+      // worse than silence — it reads as a verdict about work that had ended.
       clearStallNote();
       updateRunUi();
       if (msg.error) addNote(`Stream ended with an error: ${msg.error}`, true);
@@ -1619,6 +1659,9 @@ function onHostMessage(msg: HostMessage): void {
       break;
     case 'stream:stalled':
       showStallNote();
+      break;
+    case 'action':
+      showActionNote(msg);
       break;
     case 'lineage':
       addLineageNote(msg.text);

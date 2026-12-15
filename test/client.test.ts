@@ -197,6 +197,74 @@ describe('HermesClient (against contract mock)', () => {
     expect(server.lastApprovalBody).toEqual({ choice: 'deny' });
   });
 
+  it('sends an Idempotency-Key and reports a replay', async () => {
+    const run = await client.createRun('hermes-agent', 'PONG', undefined, undefined, undefined, 'vsh-key-1');
+    expect(server.lastRunHeaders['idempotency-key']).toBe('vsh-key-1');
+    expect(run.replayed).toBeFalsy();
+
+    // Same key, same body: the gateway replays the original run instead of
+    // starting a second turn (live-verified: 202 + Idempotency-Replayed: true).
+    const again = await client.createRun('hermes-agent', 'PONG', undefined, undefined, undefined, 'vsh-key-1');
+    expect(again.run_id).toBe(run.run_id);
+    expect(again.replayed).toBe(true);
+  });
+
+  it('omits the header when no key is given', async () => {
+    await client.createRun('hermes-agent', 'PONG');
+    expect(server.lastRunHeaders['idempotency-key']).toBeUndefined();
+  });
+
+  it('attaches to an existing run and delivers its events', async () => {
+    // The reattach path used after a window reload: no POST, just the events
+    // stream, normalized the same way a fresh submit is.
+    const seen: string[] = [];
+    await client.attachRun('run_test_runs1', 'api_seed_1', (ev) => seen.push(ev.type)).done;
+    expect(seen).toContain('tool.started');
+    expect(seen).toContain('approval.request');
+    expect(seen[seen.length - 1]).toBe('done');
+  });
+
+  it('reattaches with no replay at all', async () => {
+    // The transcript just fetched is the record of the past; replaying the
+    // buffer on top of it duplicates finished turns and resurrects approval
+    // cards that were already answered. So the reattach asks for the live tail
+    // only, via a Last-Event-ID past any real sequence.
+    await client.attachRun('run_test_runs1', 'api_seed_1', () => undefined).done;
+    expect(server.lastEventsHeaders['last-event-id']).toBe('9007199254740991');
+  });
+
+  it('reads the shutdown signals 1.0.x puts on the run projection', async () => {
+    // A run cut short by a gateway restart is not a mystery connection error:
+    // the status says `interrupted`, and a run still draining carries
+    // shutdown_requested_at.
+    server.runProjection = { object: 'hermes.run', status: 'interrupted', shutdown_requested_at: 1797200000 };
+    const run = await client.getRun('run_test_runs1');
+    expect(run.status).toBe('interrupted');
+    expect(run.shutdown_requested_at).toBe(1797200000);
+  });
+
+  it('acknowledges a lost outcome with exactly the two ids the gateway wants', async () => {
+    // Field set is validated exactly: extra or missing keys are 400.
+    const receipt = await client.resolveUnknownRun('run_test_runs1', 'adm_known', 3);
+    expect(server.lastResolveUnknownBody).toEqual({ admission_id: 'adm_known', execution_generation: 3 });
+    expect(receipt.status).toBe('terminal');
+    expect(receipt.outcome).toBe('interrupted');
+  });
+
+  it('surfaces a rejected acknowledgement instead of pretending it worked', async () => {
+    await expect(client.resolveUnknownRun('run_test_runs1', 'adm_wrong', 1)).rejects.toThrow(/not_found/);
+  });
+
+  it('keeps the gateway seq on normalized events (the resume point)', async () => {
+    // Dropping seq here silently disabled resume: the record had nothing to
+    // store, so every reload replayed the run from zero.
+    const seen: { type: string; seq?: number }[] = [];
+    await client.attachRun('run_test_runs1', 'api_seed_1', (ev) => seen.push(ev)).done;
+    const withSeq = seen.filter((e) => typeof e.seq === 'number');
+    expect(withSeq.length).toBe(seen.length);
+    expect(seen.at(-1)?.type).toBe('done');
+  });
+
   it('creates a run with model and session_id in the body', async () => {
     const run = await client.createRun('deepseek-v4-flash', 'PONG', 'api_seed_1');
     expect(run.run_id).toMatch(/^run_/);

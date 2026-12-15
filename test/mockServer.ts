@@ -111,9 +111,24 @@ export class MockHermesServer {
   private sessions: MockSession[] = [];
   /** Last POST /v1/runs body — lets tests assert the client's run contract. */
   lastRunBody: Record<string, unknown> | null = null;
+  /** Headers of the last POST /v1/runs — the Idempotency-Key contract. */
+  lastRunHeaders: Record<string, string | string[] | undefined> = {};
+  /** Headers of the last /v1/runs/{id}/events GET — the resume point. */
+  lastEventsHeaders: Record<string, string | string[] | undefined> = {};
+  /** Idempotency-Key → run_id the mock replays for an identical retry. */
+  private runIdempotency = new Map<string, string>();
   /** Last POST /v1/runs/{id}/approval body — the run-control contract
    *  (legacy bare {choice} vs the authority triple). */
   lastApprovalBody: Record<string, unknown> | null = null;
+  /** Last POST /v1/runs/{id}/resolve-unknown body — the lost-outcome ack. */
+  lastResolveUnknownBody: Record<string, unknown> | null = null;
+  /** Projection served by GET /v1/runs/{id}. Tests override it to drive the
+   *  statuses a stream drop can reveal (interrupted, draining, completed…). */
+  runProjection: Record<string, unknown> = {
+    object: 'hermes.run',
+    status: 'completed',
+    output: 'done',
+  };
   baseUrl = '';
   readonly apiKey = API_KEY;
 
@@ -309,6 +324,17 @@ export class MockHermesServer {
     if (path === '/v1/runs' && method === 'POST') {
       const body = await readBody(req);
       this.lastRunBody = body;
+      this.lastRunHeaders = req.headers as Record<string, string | string[] | undefined>;
+      // Idempotency: an identical retry of a stored key replays the original
+      // run (202 + `Idempotency-Replayed: true`), which is what the plugin's
+      // duplicate-send and reload paths rely on. Live-verified on Hermes 1.0.2.
+      const key = String(req.headers['idempotency-key'] ?? '');
+      if (key && this.runIdempotency.has(key)) {
+        res.setHeader('Idempotency-Replayed', 'true');
+        this.json(res, 202, { run_id: this.runIdempotency.get(key) as string, status: 'started' });
+        return;
+      }
+      if (key) this.runIdempotency.set(key, 'run_test_runs1');
       this.json(res, 202, { run_id: 'run_test_runs1', status: 'started' });
       return;
     }
@@ -316,23 +342,60 @@ export class MockHermesServer {
     if (runEventsM && method === 'GET') {
       // Real runs-stream shape: `data:` frames WITHOUT an `event:` SSE line
       // (the type rides inside the JSON), ending with `: stream closed`.
+      this.lastEventsHeaders = req.headers as Record<string, string | string[] | undefined>;
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
       });
-      for (const frame of RUNS_STREAM) {
-        res.write(`data: ${JSON.stringify(frame)}\n\n`);
-      }
+      // The gateway stamps `seq` on every frame; the client keeps it so a
+      // reloaded window can resume from it (Last-Event-ID).
+      RUNS_STREAM.forEach((frame, seq) => {
+        res.write(`data: ${JSON.stringify({ ...frame, seq })}\n\n`);
+      });
       res.write(': stream closed\n\n');
       res.end();
       return;
     }
-    const runM = path.match(/^\/v1\/runs\/([^/]+)\/(stop|approval|steer)$/);
+    const runGetM = path.match(/^\/v1\/runs\/([^/]+)$/);
+    if (runGetM && method === 'GET') {
+      this.json(res, 200, { ...this.runProjection, run_id: runGetM[1] });
+      return;
+    }
+    const runM = path.match(/^\/v1\/runs\/([^/]+)\/(stop|approval|steer|resolve-unknown)$/);
     if (runM && method === 'POST') {
       if (runM[2] === 'steer') {
         // Live-verified 0.20.4+ shape: accepted verdict, not the generic ok.
         this.json(res, 200, { object: 'hermes.run.steer', run_id: runM[1], accepted: true });
+        return;
+      }
+      if (runM[2] === 'resolve-unknown') {
+        // Exact field set {admission_id, execution_generation}; anything else
+        // is 400, and an unknown admission is 409 not_found (verified live).
+        const body = await readBody(req);
+        this.lastResolveUnknownBody = body;
+        const gen = body.execution_generation;
+        if (typeof body.admission_id !== 'string' || typeof gen !== 'number') {
+          this.json(res, 400, {
+            error: { message: 'invalid_params', type: 'invalid_request_error', param: null, code: 'invalid_params' },
+          });
+          return;
+        }
+        if (body.admission_id !== 'adm_known') {
+          this.json(res, 409, {
+            error: { message: 'not_found', type: 'invalid_request_error', param: null, code: 'not_found' },
+          });
+          return;
+        }
+        this.json(res, 200, {
+          run_id: runM[1],
+          admission_id: body.admission_id,
+          status: 'terminal',
+          outcome: 'interrupted',
+          authority_epoch: 1,
+          execution_generation: gen,
+          sequence: 7,
+        });
         return;
       }
       if (runM[2] === 'approval') {

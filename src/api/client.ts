@@ -16,6 +16,7 @@ import type {
   ModelOptionsResponse,
   RunControl,
   RunInfo,
+  RunResolution,
   RuntimeInfo,
   SessionChatRequest,
   SessionChatResponse,
@@ -113,6 +114,11 @@ export async function parseSse(
   }
 }
 
+/** A Last-Event-ID past any real sequence: attach with no replay at all. The
+ *  gateway only sends events whose seq is higher, so this asks for the live
+ *  tail and nothing before it. */
+const SKIP_REPLAY = 9_007_199_254_740_991;
+
 export class HermesClient {
   readonly baseUrl: string;
   private readonly apiKey: string;
@@ -133,6 +139,15 @@ export class HermesClient {
   }
 
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    return (await this.requestWithResponse<T>(path, init)).body;
+  }
+
+  /** The same call, keeping the Response object: the runs submit needs a
+   *  header (`Idempotency-Replayed`) that only the response carries. */
+  private async requestWithResponse<T>(
+    path: string,
+    init?: RequestInit,
+  ): Promise<{ body: T; res: Response }> {
     let res: Response;
     try {
       res = await fetch(`${this.baseUrl}${path}`, {
@@ -155,8 +170,8 @@ export class HermesClient {
         detail.type,
       );
     }
-    if (res.status === 204) return undefined as T;
-    return (await res.json()) as T;
+    if (res.status === 204) return { body: undefined as T, res };
+    return { body: (await res.json()) as T, res };
   }
 
   private async readErrorBody(res: Response): Promise<{ message?: string; code?: string; type?: string }> {
@@ -349,6 +364,7 @@ export class HermesClient {
     sessionId?: string,
     provider?: string,
     history?: { role: string; content: string }[],
+    idempotencyKey?: string,
   ): Promise<RunInfo> {
     // The runs API needs the model+provider explicitly (it does NOT fall
     // back to the session's locked model — that lock is honored only by the
@@ -369,10 +385,19 @@ export class HermesClient {
     if (provider) body.provider = provider;
     if (sessionId) body.session_id = sessionId;
     if (history && history.length > 0) body.conversation_history = history;
-    return this.request<RunInfo>('/v1/runs', {
+    // A key makes the submit safely retryable: an identical retry returns the
+    // ORIGINAL run_id with `Idempotency-Replayed: true` (202, live-verified),
+    // including after a gateway restart. The same key with a different body is
+    // a 409 idempotency_key_conflict by design, so one key per submission.
+    const headers: Record<string, string> = {};
+    if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+    return this.requestWithResponse<RunInfo>('/v1/runs', {
       method: 'POST',
       body: JSON.stringify(body),
-    });
+      headers,
+    }).then(({ body: run, res }) =>
+      res.headers.get('Idempotency-Replayed') === 'true' ? { ...run, replayed: true } : run,
+    );
   }
 
   /**
@@ -401,6 +426,7 @@ export class HermesClient {
     signal?: AbortSignal,
     onKeepalive?: () => void,
     history?: { role: string; content: string }[],
+    idempotencyKey?: string,
   ): StreamHandle {
     const controller = new AbortController();
     const onAbort = () => controller.abort();
@@ -409,7 +435,7 @@ export class HermesClient {
     const done = (async () => {
       let run: RunInfo;
       try {
-        run = await this.createRun(model, message, sessionId, provider, history);
+        run = await this.createRun(model, message, sessionId, provider, history, idempotencyKey);
       } catch (err) {
         if ((err as Error).name === 'AbortError') return;
         throw err;
@@ -428,122 +454,7 @@ export class HermesClient {
       }));
       onEvent(synth('message.started', { message: { id: messageId, role: 'assistant' } }));
 
-      let res: Response;
-      try {
-        res = await fetch(`${this.baseUrl}/v1/runs/${encodeURIComponent(runId)}/events`, {
-          method: 'GET',
-          headers: this.headers(),
-          signal: controller.signal,
-        });
-      } catch (err) {
-        if ((err as Error).name === 'AbortError') return;
-        throw new HermesApiError(
-          `Cannot reach Hermes at ${this.baseUrl} (${(err as Error).message})`,
-          0,
-          'connection_failed',
-        );
-      }
-      if (!res.ok || !res.body) {
-        const detail = await this.readErrorBody(res);
-        throw new HermesApiError(
-          detail.message || `${res.status} ${res.statusText}`,
-          res.status,
-          detail.code,
-          detail.type,
-        );
-      }
-      await parseSse(res.body, (frame) => {
-        try {
-          const parsed = JSON.parse(frame.data) as { event?: string } & Record<string, unknown>;
-          const type = parsed.event;
-          if (!type) return;
-          switch (type) {
-            case 'message.delta':
-              onEvent(synth('assistant.delta', { message_id: messageId, delta: String(parsed.delta ?? '') }));
-              break;
-            case 'tool.started':
-              onEvent(synth('tool.started', {
-                message_id: messageId,
-                tool_name: String(parsed.tool ?? ''),
-                preview: (parsed.preview as string | null) ?? null,
-                args: null,
-              }));
-              break;
-            case 'tool.completed':
-              onEvent(synth('tool.completed', {
-                message_id: messageId,
-                tool_name: String(parsed.tool ?? ''),
-                preview: null,
-                args: null,
-              }));
-              // The runs stream flags failures on tool.completed itself
-              // (error: true) — the webview needs tool.failed to flip the card.
-              if (parsed.error) {
-                onEvent(synth('tool.failed', {
-                  message_id: messageId,
-                  tool_name: String(parsed.tool ?? ''),
-                  preview: null,
-                  args: null,
-                }));
-              }
-              break;
-            case 'reasoning.available':
-              onEvent(synth('tool.progress', {
-                message_id: messageId,
-                tool_name: '_thinking',
-                delta: String(parsed.text ?? ''),
-              }));
-              break;
-            case 'approval.request':
-              onEvent(synth('approval.request', {
-                command: parsed.command,
-                preview: parsed.preview,
-                pattern_key: parsed.pattern_key,
-                pattern_keys: parsed.pattern_keys,
-                description: parsed.description,
-                allow_permanent: parsed.allow_permanent,
-                allow_session: parsed.allow_session,
-                request_id: parsed.request_id,
-                choices: parsed.choices,
-              }));
-              break;
-            case 'approval.responded':
-              onEvent(synth('approval.responded', { choice: parsed.choice, resolved: parsed.resolved }));
-              break;
-            case 'run.completed':
-              onEvent(synth('assistant.completed', {
-                message_id: messageId,
-                content: String(parsed.output ?? ''),
-                completed: true,
-                partial: false,
-                interrupted: false,
-                runtime: ((parsed.usage as { runtime?: RuntimeInfo } | undefined)?.runtime ?? {}) as RuntimeInfo,
-              }));
-              onEvent(synth('run.completed', {
-                message_id: messageId,
-                completed: true,
-                messages: [],
-                usage: parsed.usage,
-              }));
-              onEvent(synth('done'));
-              break;
-            case 'run.failed':
-              onEvent(synth('run.failed', { error: String(parsed.error ?? 'unknown error') }));
-              break;
-            case 'run.cancelled':
-              onEvent(synth('run.cancelled'));
-              break;
-            case 'error':
-              onEvent(synth('error', { message: String(parsed.message ?? 'unknown error') }));
-              break;
-            default:
-              // Unknown frames are ignored — forward compatibility.
-              break;
-          }
-        } catch {
-          // Non-JSON data frames are ignored.
-        }
-      }, controller.signal, onKeepalive);
+      await this.readRunEvents(run.run_id, sessionId, onEvent, controller.signal, onKeepalive);
     })();
 
     return {
@@ -551,6 +462,209 @@ export class HermesClient {
       done,
     };
   }
+
+  /** Read a run's events and normalize them to the webview's vocabulary.
+   *  Shared by a fresh submit and a reattach: Hermes replays a run's buffered
+   *  tail to a new subscriber, which is what makes reload-resume work. */
+  private async readRunEvents(
+    runId: string,
+    sessionId: string,
+    onEvent: (event: StreamEvent) => void,
+    signal: AbortSignal | undefined,
+    onKeepalive?: () => void,
+    lastSeq = -1,
+  ): Promise<void> {
+    const messageId = `msg_${runId.replace(/^run_/, '')}`;
+    const base = { run_id: runId, session_id: sessionId };
+    // `frameSeq` is set per frame before each normalization and rides along, so
+    // downstream code (the pending-run record) can see how far it has read.
+    let frameSeq: number | undefined;
+    const synth = (type: string, extra: Record<string, unknown> = {}): StreamEvent =>
+      ({
+        ...base,
+        ...(frameSeq === undefined ? {} : { seq: frameSeq }),
+        ...extra,
+        type,
+      }) as StreamEvent;
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}/v1/runs/${encodeURIComponent(runId)}/events`, {
+        method: 'GET',
+        // Last-Event-ID is the standard SSE resume header and the gateway reads
+        // it (also as ?last_seq=): only events with a HIGHER seq are sent.
+        headers: this.headers(lastSeq >= 0 ? { 'Last-Event-ID': String(lastSeq) } : undefined),
+        signal,
+      });
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
+      throw new HermesApiError(
+        `Cannot reach Hermes at ${this.baseUrl} (${(err as Error).message})`,
+        0,
+        'connection_failed',
+      );
+    }
+    if (!res.ok || !res.body) {
+      const detail = await this.readErrorBody(res);
+      throw new HermesApiError(
+        detail.message || `${res.status} ${res.statusText}`,
+        res.status,
+        detail.code,
+        detail.type,
+      );
+    }
+    await parseSse(res.body, (frame) => {
+      try {
+        const parsed = JSON.parse(frame.data) as { event?: string } & Record<string, unknown>;
+        const type = parsed.event;
+        if (!type) return;
+        // Keep the gateway's sequence number on every normalized event: it is
+        // the resume point a reloaded window asks for (Last-Event-ID), and
+        // dropping it here silently disabled resume.
+        frameSeq = typeof parsed.seq === 'number' ? parsed.seq : undefined;
+        switch (type) {
+          case 'message.delta':
+            onEvent(synth('assistant.delta', { message_id: messageId, delta: String(parsed.delta ?? '') }));
+            break;
+          case 'tool.started':
+            onEvent(synth('tool.started', {
+              message_id: messageId,
+              tool_name: String(parsed.tool ?? ''),
+              preview: (parsed.preview as string | null) ?? null,
+              args: null,
+            }));
+            break;
+          case 'tool.completed':
+            onEvent(synth('tool.completed', {
+              message_id: messageId,
+              tool_name: String(parsed.tool ?? ''),
+              preview: null,
+              args: null,
+            }));
+            // The runs stream flags failures on tool.completed itself
+            // (error: true) — the webview needs tool.failed to flip the card.
+            if (parsed.error) {
+              onEvent(synth('tool.failed', {
+                message_id: messageId,
+                tool_name: String(parsed.tool ?? ''),
+                preview: null,
+                args: null,
+              }));
+            }
+            break;
+          case 'reasoning.available':
+            onEvent(synth('tool.progress', {
+              message_id: messageId,
+              tool_name: '_thinking',
+              delta: String(parsed.text ?? ''),
+            }));
+            break;
+          case 'approval.request':
+            onEvent(synth('approval.request', {
+              command: parsed.command,
+              preview: parsed.preview,
+              pattern_key: parsed.pattern_key,
+              pattern_keys: parsed.pattern_keys,
+              description: parsed.description,
+              allow_permanent: parsed.allow_permanent,
+              allow_session: parsed.allow_session,
+              request_id: parsed.request_id,
+              choices: parsed.choices,
+            }));
+            break;
+          case 'approval.responded':
+            onEvent(synth('approval.responded', { choice: parsed.choice, resolved: parsed.resolved }));
+            break;
+          case 'run.completed':
+            onEvent(synth('assistant.completed', {
+              message_id: messageId,
+              content: String(parsed.output ?? ''),
+              completed: true,
+              partial: false,
+              interrupted: false,
+              runtime: ((parsed.usage as { runtime?: RuntimeInfo } | undefined)?.runtime ?? {}) as RuntimeInfo,
+            }));
+            onEvent(synth('run.completed', {
+              message_id: messageId,
+              completed: true,
+              messages: [],
+              usage: parsed.usage,
+            }));
+            onEvent(synth('done'));
+            break;
+          case 'run.interrupted':
+            // The gateway is shutting down mid-run; 1.0.x reports this as its
+            // own event instead of ending the stream silently.
+            onEvent(
+              synth('run.interrupted', {
+                message: String(parsed.message ?? 'The gateway shut down during this turn.'),
+                shutdown_requested_at: parsed.shutdown_requested_at ?? null,
+              }),
+            );
+            break;
+          case 'run.failed':
+            onEvent(synth('run.failed', { error: String(parsed.error ?? 'unknown error') }));
+            break;
+          case 'run.cancelled':
+            onEvent(synth('run.cancelled'));
+            break;
+          case 'error':
+            onEvent(synth('error', { message: String(parsed.message ?? 'unknown error') }));
+            break;
+          default:
+            // Unknown frames are ignored — forward compatibility.
+            break;
+        }
+      } catch {
+        // Non-JSON data frames are ignored.
+      }
+    }, signal, onKeepalive);
+  }
+
+  /** Attach to a run that is already in flight — e.g. after a window reload —
+   *  and stream its events. Hermes replays a run's buffered tail to a new
+   *  subscriber, so the caller sees the frames the original subscriber saw.
+   *
+   *  A reattach deliberately SKIPS the replay: the transcript that was just
+   *  fetched is the record of everything before the reload, so re-rendering
+   *  the buffer on top of it would duplicate finished turns — and would show
+   *  approval cards that were already answered. A still-pending approval is
+   *  rebuilt from the run projection instead, which is the only source that
+   *  knows it is still live. */
+  attachRun(
+    runId: string,
+    sessionId: string,
+    onEvent: (event: StreamEvent) => void,
+    onKeepalive?: () => void,
+  ): StreamHandle {
+    const controller = new AbortController();
+    return {
+      done: this.readRunEvents(runId, sessionId, onEvent, controller.signal, onKeepalive, SKIP_REPLAY),
+      abort: () => controller.abort(),
+    };
+  }
+  /** Acknowledge a run whose outcome was lost (authority restart mid-turn).
+   *  The gateway refuses further turns in that session until it is done, so
+   *  this is the difference between "stuck forever" and "here is what
+   *  happened". The server validates the field set exactly:
+   *  {admission_id, execution_generation} and nothing else. */
+  async resolveUnknownRun(
+    runId: string,
+    admissionId: string,
+    executionGeneration: number,
+  ): Promise<RunResolution> {
+    return this.request<RunResolution>(
+      `/v1/runs/${encodeURIComponent(runId)}/resolve-unknown`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          admission_id: admissionId,
+          execution_generation: executionGeneration,
+        }),
+      },
+    );
+  }
+
+
 
   getRun(runId: string): Promise<RunInfo> {
     return this.request<RunInfo>(`/v1/runs/${encodeURIComponent(runId)}`, {

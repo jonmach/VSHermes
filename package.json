@@ -1,7 +1,7 @@
 {
   "name": "vsh-hermes",
   "displayName": "VSHermes",
-  "description": "Hermes Agent chat for VS Code — full agent UI (multiline input, image paste, slash commands, history, tool activity, approvals) over the Hermes API Server.",
+  "description": "Hermes Agent chat for VS Code \u2014 full agent UI (multiline input, image paste, slash commands, history, tool activity, approvals) over the Hermes API Server.",
   "version": "2.0.14",
   "publisher": "synapticity",
   "license": "MIT",
@@ -121,7 +121,7 @@
       },
       {
         "command": "vsh.hermes.attachFiles",
-        "title": "VSHermes: Attach File(s)…",
+        "title": "VSHermes: Attach File(s)\u2026",
         "icon": "$(paperclip)"
       },
       {
@@ -131,8 +131,12 @@
       },
       {
         "command": "vsh.hermes.endpoints",
-        "title": "VSHermes: Endpoints…",
+        "title": "VSHermes: Endpoints\u2026",
         "icon": "$(server)"
+      },
+      {
+        "command": "vsh.hermes.diagnostics",
+        "title": "VSHermes: Copy Diagnostics"
       }
     ],
     "menus": {
@@ -207,15 +211,18 @@
         "vsh.hermes.endpoints": {
           "type": "array",
           "default": [],
-          "description": "Named Hermes API Server endpoint profiles: [{ id, name, url, contextLength? }]. API keys are stored per profile in VS Code SecretStorage, never here. contextLength (optional) is the model context window in tokens — the server exposes no context numbers, and the plugin uses this to budget the history it sends with every run."
+          "description": "Named Hermes API Server endpoint profiles: [{ id, name, url, contextLength? }]. API keys are stored per profile in VS Code SecretStorage, never here. contextLength (optional) is the model context window in tokens \u2014 the server exposes no context numbers, and the plugin uses this to budget the history it sends with every run."
         },
         "vsh.hermes.contextLength": {
           "type": "number",
           "default": 128000,
-          "description": "Model context window in tokens for the active endpoint (used to budget the conversation history the plugin sends with every /v1/runs call — the Hermes API server does not expose context sizes). Set 1048576 for deepseek 1M-class models; keep at the model's num_ctx for local models. Overridden by the active endpoint profile's contextLength."
+          "description": "Model context window in tokens for the active endpoint (used to budget the conversation history the plugin sends with every /v1/runs call \u2014 the Hermes API server does not expose context sizes). Set 1048576 for deepseek 1M-class models; keep at the model's num_ctx for local models. Overridden by the active endpoint profile's contextLength."
         },
         "vsh.hermes.activeEndpoint": {
-          "type": ["string", "null"],
+          "type": [
+            "string",
+            "null"
+          ],
           "default": null,
           "description": "Id of the active endpoint profile (null = legacy baseUrl resolution)."
         },
@@ -236,7 +243,11 @@
         },
         "vsh.hermes.imageTransfer": {
           "type": "string",
-          "enum": ["auto", "inline", "file"],
+          "enum": [
+            "auto",
+            "inline",
+            "file"
+          ],
           "default": "auto",
           "description": "How pasted images reach Hermes: inline = image_url parts (requires a vision-capable main model); file = saved to $HERMES_HOME/attachments and referenced by path (works with text-only models via Hermes' vision fallback chain); auto = inline only when the model advertises vision capability."
         }
@@ -249,7 +260,8 @@
     "test": "vitest run",
     "test:live": "VSHERMES_LIVE=1 vitest run test/live.integration.test.ts",
     "package": "npm run compile && npx @vscode/vsce package --out dist",
-    "check-sync": "node scripts/check-sync.mjs"
+    "check-sync": "node scripts/check-sync.mjs",
+    "test:reload": "VSHERMES_LIVE=1 vitest run test/reload.integration.test.ts"
   },
   "dependencies": {
     "dompurify": "^3.1.6",
