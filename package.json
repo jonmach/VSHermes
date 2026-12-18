@@ -2,7 +2,7 @@
   "name": "vsh-hermes",
   "displayName": "VSHermes",
   "description": "Hermes Agent chat for VS Code \u2014 full agent UI (multiline input, image paste, slash commands, history, tool activity, approvals) over the Hermes API Server.",
-  "version": "2.1.0",
+  "version": "2.1.1-wip",
   "publisher": "synapticity",
   "license": "MIT",
   "repository": {
@@ -216,7 +216,15 @@
         "vsh.hermes.contextLength": {
           "type": "number",
           "default": 128000,
-          "description": "Model context window in tokens for the active endpoint (used to budget the conversation history the plugin sends with every /v1/runs call \u2014 the Hermes API server does not expose context sizes). Set 1048576 for deepseek 1M-class models; keep at the model's num_ctx for local models. Overridden by the active endpoint profile's contextLength."
+          "description": "Model context window in tokens for the active endpoint (used to budget the conversation history the plugin sends with every /v1/runs call \u2014 the Hermes API server does not expose context sizes). Set 1048576 for deepseek 1M-class models; keep at the model's num_ctx for local models. Overridden by the active endpoint profile's contextLength and by a per-model entry in vsh.hermes.modelContextLengths."
+        },
+        "vsh.hermes.modelContextLengths": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "number"
+          },
+          "description": "Per-model context window in tokens, keyed by '<canonical server URL>|<provider slug>|<model id>'. Written when the plugin asks for the window of a model that only a refreshed provider listing surfaced; takes precedence over the endpoint profile's contextLength and vsh.hermes.contextLength."
         },
         "vsh.hermes.activeEndpoint": {
           "type": [

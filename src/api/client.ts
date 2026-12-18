@@ -718,8 +718,14 @@ export class HermesClient {
 
   // ── discovery ────────────────────────────────────────────────────
 
-  modelOptions(): Promise<ModelOptionsResponse> {
-    return this.request<ModelOptionsResponse>('/api/model/options', { method: 'GET' });
+  /** Picker payload. With `refresh`, ask the gateway to re-read every
+   *  provider's live model list (e.g. a local server's /v1/models) instead
+   *  of serving the list it already holds. */
+  modelOptions(refresh = false): Promise<ModelOptionsResponse> {
+    return this.request<ModelOptionsResponse>(
+      `/api/model/options${refresh ? '?refresh=1' : ''}`,
+      { method: 'GET' },
+    );
   }
 
   listSkills(): Promise<{ data: SkillInfo[] }> {

@@ -1,6 +1,6 @@
 # VSHermes — Hermes Agent chat for VS Code
 
-> One product, current build 2.1.0 — each build re-verified
+> One product, current build 2.1.1-wip — each build re-verified
 > against the pinned Hermes API surface. This README describes current
 > functionality, not history (see CHANGELOG.md for the change log).
 
@@ -315,7 +315,8 @@ code --install-extension dist/vsh-hermes-<version>.vsix --force
 ```
 
 Settings: `vsh.hermes.baseUrl` (default `http://127.0.0.1:8642`),
-`vsh.hermes.endpoints`, `vsh.hermes.activeEndpoint`,
+`vsh.hermes.endpoints`, `vsh.hermes.activeEndpoint`, `vsh.hermes.contextLength`,
+`vsh.hermes.modelContextLengths`,
 `vsh.hermes.checkSyncOnStartup`, `vsh.hermes.maxImageBytes`,
 `vsh.hermes.maxImageDimension`, `vsh.hermes.imageTransfer`.
 

@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.1.1-wip
+
+- **Every model a local server offers is listed, not only those named in
+  config.** Choosing a provider showed the model list the gateway already
+  held for it — for a provider backed by a live endpoint (LM Studio, Ollama,
+  a llama.cpp server) that list can be missing, leaving only the few models
+  declared in config. After a provider is picked, the plugin now asks for a
+  fresh listing of every provider and offers what comes back for that
+  provider. If the request fails or returns no models, the list from the
+  first fetch is used unchanged (the failure is written to the log). Covered
+  by a client test against the mock server that asserts the refresh request
+  and the enlarged list; the picker path that swaps in the refreshed list is
+  not covered by an automated test.
+- **A refreshed model can have its own context window.** Picking a model
+  that only the refresh listing surfaced now asks for its context window
+  when none is configured — not in `vsh.hermes.modelContextLengths`, not on
+  the active endpoint profile, not via an explicit `vsh.hermes.contextLength`.
+  A value entered is stored per server URL, provider and model and used to
+  budget the history sent with every run for that model. Left empty or
+  dismissed, the model keeps the 128K default assumption and the session
+  states the assumed window and the budget actually sent. Models already in
+  the first listing, and endpoints/lengths already configured, behave as
+  before: the 128K default still applies when nothing is configured. Covered
+  by unit tests for the key, resolution precedence, budget and input
+  validation; the prompt itself is not covered by an automated test.
+
 ## 2.1.0 (2026-12-14)
 
 - **A run survives a window reload.** Reloading VS Code while a turn was

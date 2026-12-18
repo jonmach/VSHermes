@@ -84,3 +84,83 @@ export function hostLabel(url: string): string {
     return '';
   }
 }
+
+// ── context window budgeting ───────────────────────────────────────
+
+/** Fallback context window when nothing is configured anywhere. */
+export const DEFAULT_CONTEXT_LENGTH = 128_000;
+
+/** Tokens reserved for the system prompt, the new message and the output. */
+export const CONTEXT_RESERVE_TOKENS = 24_000;
+
+/** Key for a per-model context length: canonical server URL + provider slug
+ *  + model id, so two endpoints or two providers never share an entry. */
+export function modelContextKey(baseUrl: string, provider: string, model: string): string {
+  return `${canonicalUrl(baseUrl)}|${provider}|${model}`;
+}
+
+export interface ContextLengthInput {
+  /** Per-model key from modelContextKey(); omit when the model is unknown. */
+  modelKey?: string | null;
+  /** Stored per-model map (vsh.hermes.modelContextLengths). */
+  modelLengths?: Record<string, number> | null;
+  /** Active endpoint profile's contextLength. */
+  endpointLength?: number | null;
+  /** Legacy vsh.hermes.contextLength setting, only when explicitly set. */
+  settingLength?: number | null;
+}
+
+export type ContextSource = 'model' | 'endpoint' | 'setting' | 'default';
+
+export interface ContextLengthResolution {
+  tokens: number;
+  source: ContextSource;
+}
+
+/** Resolve the context window: per-model map → endpoint profile → explicit
+ *  setting → 128K default. The source tells callers whether the value was
+ *  configured ('model'/'endpoint'/'setting') or is only assumed ('default'). */
+export function resolveContextLength(input: ContextLengthInput): ContextLengthResolution {
+  const { modelKey, modelLengths, endpointLength, settingLength } = input;
+  const valid = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;
+  if (modelKey && modelLengths && valid(modelLengths[modelKey])) {
+    return { tokens: modelLengths[modelKey], source: 'model' };
+  }
+  if (valid(endpointLength)) return { tokens: endpointLength, source: 'endpoint' };
+  if (valid(settingLength)) return { tokens: settingLength, source: 'setting' };
+  return { tokens: DEFAULT_CONTEXT_LENGTH, source: 'default' };
+}
+
+/** History token budget for a context window. Stays under the server's
+ *  compaction trigger (0.75 × ctx below 512K, else 0.5 × ctx — raise-only
+ *  floor; verified in logs) with margin, minus the reserve. */
+export function historyBudgetTokens(ctx: number): number {
+  const trigger = ctx < 512_000 ? 0.7 * ctx : 0.45 * ctx;
+  return Math.max(0, Math.floor(trigger) - CONTEXT_RESERVE_TOKENS);
+}
+
+export interface ParsedContextLength {
+  /** Parsed tokens, or null when the input was left empty. */
+  tokens: number | null;
+  /** Validation message for showInputBox.validateInput, or null when valid. */
+  error: string | null;
+}
+
+/** Parse what the user typed for a model's context window. Empty input means
+ *  "keep the assumption" (tokens null, no error). Accepts plain digits with
+ *  optional commas, underscores or spaces as thousands separators. */
+export function parseContextLengthInput(text: string): ParsedContextLength {
+  const cleaned = text.trim().replace(/[,_\s]/g, '');
+  if (cleaned.length === 0) return { tokens: null, error: null };
+  if (!/^\d+$/.test(cleaned)) {
+    return { tokens: null, error: 'Enter the context window in tokens (digits only), e.g. 32768' };
+  }
+  const n = Number(cleaned);
+  if (!Number.isSafeInteger(n) || n < 1024) {
+    return { tokens: null, error: 'Context window must be at least 1024 tokens' };
+  }
+  if (n > 10_000_000) {
+    return { tokens: null, error: 'Context window must be at most 10,000,000 tokens' };
+  }
+  return { tokens: n, error: null };
+}

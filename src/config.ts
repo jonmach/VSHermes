@@ -11,7 +11,14 @@
 
 import * as vscode from 'vscode';
 import { resolveHermesEnv } from './hermesEnv';
-import { canonicalUrl, EndpointProfile, normalizeUrl } from './endpointCore';
+import {
+  canonicalUrl,
+  ContextLengthResolution,
+  EndpointProfile,
+  modelContextKey,
+  normalizeUrl,
+  resolveContextLength,
+} from './endpointCore';
 
 const SECRET_KEY = 'vsh.hermes.apiKey';
 
@@ -90,19 +97,64 @@ export function getBaseUrl(): string {
   return getLocalUrl();
 }
 
+/** Stored per-model context lengths (vsh.hermes.modelContextLengths), keyed
+ *  by modelContextKey(baseUrl, provider, model). */
+export function getModelContextLengths(): Record<string, number> {
+  const raw = vscode.workspace
+    .getConfiguration('vsh.hermes')
+    .get<Record<string, number>>('modelContextLengths', {});
+  return raw && typeof raw === 'object' ? raw : {};
+}
+
+export async function setModelContextLength(
+  baseUrl: string,
+  provider: string,
+  model: string,
+  tokens: number,
+): Promise<void> {
+  const key = modelContextKey(baseUrl, provider, model);
+  const next = { ...getModelContextLengths(), [key]: tokens };
+  await vscode.workspace
+    .getConfiguration('vsh.hermes')
+    .update('modelContextLengths', next, vscode.ConfigurationTarget.Global);
+}
+
+/** The legacy vsh.hermes.contextLength setting, only when the user actually
+ *  set it. The manifest declares a default of 128000, so a plain get() cannot
+ *  tell an explicit value from the default — inspect() can. */
+function getExplicitContextLength(): number | null {
+  const cfg = vscode.workspace.getConfiguration('vsh.hermes');
+  const inspected = cfg.inspect<number>('contextLength');
+  const explicit = inspected?.globalValue ?? inspected?.workspaceValue ?? inspected?.workspaceFolderValue;
+  if (explicit && explicit > 0) return explicit;
+  return null;
+}
+
 /**
  * Model context window (tokens) for the history budget. The gateway exposes
- * no context numbers to clients, so this is config: endpoint profile
- * contextLength → legacy vsh.hermes.contextLength setting → 128K default.
+ * no context numbers to clients, so this is config: per-model entry (keyed
+ * by server URL + provider + model) → active endpoint profile contextLength
+ * → explicit vsh.hermes.contextLength setting → 128K default. Returns the
+ * resolution with its source so callers can tell a configured value from an
+ * assumed default.
  */
-export function getContextLength(): number {
+export function resolveContextLengthFor(
+  model?: string | null,
+  provider?: string | null,
+): ContextLengthResolution {
   const active = getActiveEndpoint();
-  if (active?.contextLength && active.contextLength > 0) return active.contextLength;
-  const legacy = vscode.workspace
-    .getConfiguration('vsh.hermes')
-    .get<number | null>('contextLength', null);
-  if (legacy && legacy > 0) return legacy;
-  return 128_000;
+  const modelKey = model && provider ? modelContextKey(getBaseUrl(), provider, model) : null;
+  return resolveContextLength({
+    modelKey,
+    modelLengths: getModelContextLengths(),
+    endpointLength: active?.contextLength ?? null,
+    settingLength: getExplicitContextLength(),
+  });
+}
+
+/** Token value only — see resolveContextLengthFor() for the precedence. */
+export function getContextLength(model?: string | null, provider?: string | null): number {
+  return resolveContextLengthFor(model, provider).tokens;
 }
 
 /** Where the API key was found (for logging/diagnostics). */

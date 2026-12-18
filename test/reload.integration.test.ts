@@ -350,7 +350,7 @@ describe.skipIf(!live)('window reload (real extension code, real gateway)', () =
     expect(pasted).toContain('record file:');
     expect(pasted).toContain('vsh-state.json');
     expect(pasted).toContain('--- log ---');
-    expect(pasted).toContain('VSHermes 2.1.0');
+    expect(pasted).toContain('VSHermes 2.1.1-wip');
     activation.dispose();
   }, 60_000);
 

@@ -122,6 +122,8 @@ export class MockHermesServer {
   lastApprovalBody: Record<string, unknown> | null = null;
   /** Last POST /v1/runs/{id}/resolve-unknown body — the lost-outcome ack. */
   lastResolveUnknownBody: Record<string, unknown> | null = null;
+  /** Query string of each GET /api/model/options — the refresh contract. */
+  modelOptionsQueries: string[] = [];
   /** Projection served by GET /v1/runs/{id}. Tests override it to drive the
    *  statuses a stream drop can reveal (interrupted, draining, completed…). */
   runProjection: Record<string, unknown> = {
@@ -213,10 +215,17 @@ export class MockHermesServer {
       return;
     }
     if (method === 'GET' && path === '/api/model/options') {
+      this.modelOptionsQueries.push(url.search);
       // Mirror real Hermes: `models` is an array of plain string IDs (see
       // hermes_cli/inventory.py `build_models_payload`). The object form is
       // kept as a regression guard for older/tolerant clients.
-      this.json(res, 200, { providers: [{ slug: 'deepseek', name: 'DeepSeek', is_current: true, models: ['deepseek-v4-flash'], total_models: 1, authenticated: true, auth_type: 'api_key', key_env: 'DEEPSEEK_API_KEY', warning: null, featured_models: ['deepseek-v4-flash'] }] });
+      const providers: unknown[] = [{ slug: 'deepseek', name: 'DeepSeek', is_current: true, models: ['deepseek-v4-flash'], total_models: 1, authenticated: true, auth_type: 'api_key', key_env: 'DEEPSEEK_API_KEY', warning: null, featured_models: ['deepseek-v4-flash'] }];
+      // A refresh re-reads every provider live, so a local server's full
+      // list appears only on ?refresh=1.
+      if (url.searchParams.get('refresh') === '1') {
+        providers.push({ slug: 'lmstudio', name: 'LM Studio', is_current: false, models: ['qwen3-8b', 'gemma-3-12b'], total_models: 2, authenticated: true, auth_type: null, key_env: '', warning: null, featured_models: [] });
+      }
+      this.json(res, 200, { providers });
       return;
     }
 

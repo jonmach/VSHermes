@@ -37,6 +37,17 @@ describe('HermesClient (against contract mock)', () => {
     expect(prov.models[0]).toBe('deepseek-v4-flash');
   });
 
+  it('asks for a live refresh on ?refresh=1 and returns the refreshed list', async () => {
+    const plain = await client.modelOptions();
+    expect(plain.providers.some((p) => p.slug === 'lmstudio')).toBe(false);
+    expect(server.modelOptionsQueries.at(-1)).toBe('');
+
+    const refreshed = await client.modelOptions(true);
+    const lm = refreshed.providers.find((p) => p.slug === 'lmstudio');
+    expect(lm?.models).toEqual(['qwen3-8b', 'gemma-3-12b']);
+    expect(server.modelOptionsQueries.at(-1)).toBe('?refresh=1');
+  });
+
   it('lists sessions', async () => {
     const res = await client.listSessions();
     expect(res.data.length).toBe(2);

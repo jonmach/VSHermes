@@ -38,11 +38,22 @@ import {
   getMaxImageBytes,
   getMaxImageDimension,
   promptForApiKey,
+  resolveContextLengthFor,
   saveEndpoints,
   setActiveEndpoint,
   setEndpointApiKey,
+  setModelContextLength,
 } from './config';
-import { canonicalUrl, hostLabel, isRemoteUrl, LOCAL_ENDPOINT_ID, makeEndpointId, normalizeUrl } from './endpointCore';
+import {
+  canonicalUrl,
+  historyBudgetTokens,
+  hostLabel,
+  isRemoteUrl,
+  LOCAL_ENDPOINT_ID,
+  makeEndpointId,
+  normalizeUrl,
+  parseContextLengthInput,
+} from './endpointCore';
 import { SLASH_COMMANDS, type SlashCommandDef, type SlashHandlerId } from './slash/commands';
 import { currentServerTarget, sessionTargetFromArg, type SessionTarget } from './sessionArg';
 import { isDrivableSource, sourceLabel } from './sessionFilter';
@@ -1745,12 +1756,12 @@ class VSHermes {
       }
       hist.push({ role: m.role, content });
     }
-    const ctx = getContextLength();
-    // Server compaction trigger: 0.75 × ctx for models < 512K, else 0.5 ×
-    // ctx (raise-only floor; verified in logs). Stay under it with margin,
-    // minus the ~24K system-prompt + new-message + output reserve.
-    const trigger = ctx < 512_000 ? 0.7 * ctx : 0.45 * ctx;
-    const budgetTokens = Math.max(0, Math.floor(trigger) - 24_000);
+    // Use the session lock's model/provider so a per-model context length
+    // (vsh.hermes.modelContextLengths) is picked up for the model this
+    // session actually runs.
+    const lock = this.sessionLockFor(sid);
+    const ctx = getContextLength(lock?.model, lock?.provider);
+    const budgetTokens = historyBudgetTokens(ctx);
     const estimate = (arr: { role: string; content: string }[]): number =>
       arr.reduce((n, h) => n + h.content.length, 0) / 4; // chars/4 ≈ tokens
     if (estimate(hist) <= budgetTokens) return hist;
@@ -2170,19 +2181,41 @@ class VSHermes {
         { placeHolder: 'Provider' },
       );
       if (!provider) return;
+      // Snapshot what the first listing already had, so a model that only the
+      // refresh surfaced can be recognised below.
+      const initialModels = new Set(
+        provider.provider.models.map((m) => (typeof m === 'string' ? m : m.id)),
+      );
+      // The picker payload only live-probes the current provider; every other
+      // row holds the list the gateway already has. Providers backed by a
+      // local server (LM Studio, Ollama, llama.cpp) serve their models from a
+      // live endpoint, so ask for a fresh pass now the provider is known and
+      // prefer that list. If the refresh fails or comes back empty, the list
+      // from the first fetch still stands.
+      let selected = provider.provider;
+      let listedByRefresh = false;
+      const refreshed = await c.modelOptions(true).catch((err) => {
+        this.logInfo(`model options refresh failed: ${(err as Error).message}`);
+        return null;
+      });
+      const fresh = refreshed?.providers.find((p) => p.slug === selected.slug);
+      if (fresh && Array.isArray(fresh.models) && fresh.models.length > 0) {
+        selected = fresh;
+        listedByRefresh = true;
+      }
       // Hermes returns `models` as plain string IDs (e.g. "anthropic/claude-opus-5"),
       // not objects. Tolerate both shapes so the picker works against every server.
-      const models = provider.provider.models.map((m) =>
+      const models = selected.models.map((m) =>
         typeof m === 'string' ? m : m.id,
       );
       const picked = await vscode.window.showQuickPick(
         models.map((m) => ({
           label: m,
           description:
-            provider.provider.slug === currentProvider && m === currentModel ? 'current' : '',
-          picked: provider.provider.slug === currentProvider && m === currentModel,
+            selected.slug === currentProvider && m === currentModel ? 'current' : '',
+          picked: selected.slug === currentProvider && m === currentModel,
         })),
-        { placeHolder: `Model (${provider.provider.name})` },
+        { placeHolder: `Model (${selected.name})` },
       );
       if (!picked) return;
       const model = picked.label;
@@ -2190,16 +2223,75 @@ class VSHermes {
         await this.newSession();
         if (!this.sessionId) return;
       }
-      const lockRes = await c.lockModel(this.sessionId, model, provider.provider.slug);
+      const lockRes = await c.lockModel(this.sessionId, model, selected.slug);
       await this.rememberSessionLock(this.sessionId, lockRes);
       const lockedModel = lockRes.runtime?.model || model;
       this.sessionModel = lockedModel;
-      this.view.post({ type: 'model', model: lockedModel, provider: provider.provider.slug });
+      this.view.post({ type: 'model', model: lockedModel, provider: selected.slug });
       this.view.postInfo(`Model locked to ${lockedModel} for this session.`);
-      this.statusBar.connected(this.pluginVersion, this.health?.version ?? null, lockedModel, getBaseUrl(), provider.provider.slug);
+      this.statusBar.connected(this.pluginVersion, this.health?.version ?? null, lockedModel, getBaseUrl(), selected.slug);
+      await this.ensureModelContextLength(
+        selected.slug,
+        lockedModel,
+        listedByRefresh && !initialModels.has(model),
+      );
     } catch (err) {
       this.reportError(err);
     }
+  }
+
+  /** A model only the refresh listing surfaced (typically a local server's
+   *  model, never named in config) may have a context window other than the
+   *  128K default. When no context length is configured for it — not in
+   *  vsh.hermes.modelContextLengths, not on the active endpoint profile, not
+   *  via an explicit vsh.hermes.contextLength — ask once and store what the
+   *  user enters, keyed by server URL + provider + model. Left empty or
+   *  dismissed: keep the 128K assumption and say so in the session, with the
+   *  budget that will actually be sent. Models that were already in the
+   *  first listing are left on the existing behaviour. */
+  private async ensureModelContextLength(
+    providerSlug: string,
+    model: string,
+    surfacedByRefresh: boolean,
+  ): Promise<void> {
+    if (!surfacedByRefresh) return;
+    const res = resolveContextLengthFor(model, providerSlug);
+    if (res.source !== 'default') return;
+    let input: string | undefined;
+    try {
+      input = await vscode.window.showInputBox({
+        title: `VSHermes — context window for ${model}`,
+        prompt:
+          `Context window in tokens for ${model} (${providerSlug}). The Hermes server does not report it; ` +
+          'the plugin uses it to budget the history sent with every run.',
+        placeHolder: 'e.g. 32768 or 131072 — leave empty to keep the 128K assumption',
+        ignoreFocusOut: true,
+        validateInput: (v) => parseContextLengthInput(v).error ?? undefined,
+      });
+    } catch (err) {
+      this.logInfo(`context-window prompt failed: ${(err as Error).message}`);
+    }
+    const parsed = parseContextLengthInput(input ?? '');
+    if (parsed.tokens !== null) {
+      try {
+        await setModelContextLength(getBaseUrl(), providerSlug, model, parsed.tokens);
+        this.view.post({
+          type: 'sessionNote',
+          text: `Context window for ${model} recorded as ${parsed.tokens.toLocaleString()} tokens (vsh.hermes.modelContextLengths).`,
+        });
+        return;
+      } catch (err) {
+        this.logInfo(`saving model context length failed: ${(err as Error).message}`);
+      }
+    }
+    const budget = historyBudgetTokens(res.tokens);
+    this.view.post({
+      type: 'sessionNote',
+      text:
+        `No context length is configured for ${model} — assuming a ${Math.round(res.tokens / 1000)}K window; ` +
+        `history is budgeted at ${Math.round(budget / 1000)}K tokens. Set the endpoint profile's contextLength ` +
+        'or vsh.hermes.contextLength to change it.',
+    });
   }
 
   // ── webview message routing ───────────────────────────────────────
