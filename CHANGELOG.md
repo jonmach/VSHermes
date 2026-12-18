@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.1.1-wip
+## 2.1.1 (2026-12-18)
 
 - **Every model a local server offers is listed, not only those named in
   config.** Choosing a provider showed the model list the gateway already

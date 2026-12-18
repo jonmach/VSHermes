@@ -2,7 +2,7 @@
   "name": "vsh-hermes",
   "displayName": "VSHermes",
   "description": "Hermes Agent chat for VS Code \u2014 full agent UI (multiline input, image paste, slash commands, history, tool activity, approvals) over the Hermes API Server.",
-  "version": "2.1.1-wip",
+  "version": "2.1.1",
   "publisher": "synapticity",
   "license": "MIT",
   "repository": {
